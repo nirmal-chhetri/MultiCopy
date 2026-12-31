@@ -372,6 +372,62 @@ impl Storage {
         Ok(rows)
     }
 
+    pub fn update_clip_text(&self, id: i64, new_text: &str) -> Result<(), String> {
+        let hash = sha256_hex(&[b"T:", new_text.as_bytes()]);
+        let dup: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT id FROM clips WHERE content_hash = ?1 AND id != ?2",
+                params![&hash, id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| format!("check duplicate edit: {e}"))?;
+        if dup.is_some() {
+            return Err("Duplicate clip already exists".to_string());
+        }
+        let now = now_unix_secs();
+        self.conn
+            .execute(
+                "UPDATE clips
+                 SET text_content = ?1,
+                     html_content = NULL,
+                     content_hash = ?2,
+                     byte_size = ?3,
+                     updated_at = ?4
+                 WHERE id = ?5",
+                params![new_text, &hash, new_text.len() as i64, now, id],
+            )
+            .map_err(|e| format!("update clip text: {e}"))?;
+        Ok(())
+    }
+
+    pub fn insert_manual_snippet(
+        &self,
+        text: &str,
+        category: Option<&str>,
+        pinned: bool,
+        max_unpinned: usize,
+    ) -> Result<i64, String> {
+        let out = self.insert_clip(
+            &NewClip {
+                payload: NewClipPayload::Text {
+                    text: text.to_string(),
+                    html: None,
+                },
+                source_app: Some("Snippet".to_string()),
+                source_title: None,
+                pinned,
+                ocr_text: None,
+            },
+            max_unpinned,
+        )?;
+        if let Some(cat) = category.map(str::trim).filter(|s| !s.is_empty()) {
+            self.set_collection(out.id, Some(cat))?;
+        }
+        Ok(out.id)
+    }
+
     pub fn delete_clip(&self, id: i64) -> Result<(), String> {
         let files: Option<(Option<String>, Option<String>)> = self
             .conn
@@ -1095,6 +1151,44 @@ mod tests {
         let after = store.get_clip(w.id).unwrap().unwrap();
         assert_eq!(after.collection, None);
         assert_eq!(store.list_collections().unwrap(), vec!["Social".to_string()]);
+
+        drop(store);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn update_clip_text_and_manual_snippet() {
+        let paths = temp_paths("edit_snip");
+        let root = paths.root.clone();
+        let store = Storage::open(paths).expect("open storage");
+
+        let sid = store
+            .insert_manual_snippet("Hello {{date}}", Some("Work"), true, 20)
+            .unwrap();
+        let loaded = store.get_clip(sid).unwrap().unwrap();
+        assert!(loaded.pinned);
+        assert_eq!(loaded.collection.as_deref(), Some("Work"));
+        assert_eq!(loaded.text_content.as_deref(), Some("Hello {{date}}"));
+
+        store
+            .update_clip_text(sid, "Updated release checklist item")
+            .unwrap();
+        let hits = store
+            .query_clips(Tab::All, Some("Work"), "checklist", 10)
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, sid);
+        assert_eq!(
+            hits[0].text_content.as_deref(),
+            Some("Updated release checklist item")
+        );
+
+        let sid2 = store
+            .insert_manual_snippet("Another snippet", None, false, 20)
+            .unwrap();
+        assert!(store
+            .update_clip_text(sid2, "Updated release checklist item")
+            .is_err());
 
         drop(store);
         let _ = fs::remove_dir_all(&root);

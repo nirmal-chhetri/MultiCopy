@@ -595,7 +595,7 @@ pub fn write_image_to_clipboard(hwnd: HWND, png_bytes: &[u8]) -> Result<(), Stri
     res
 }
 
-pub fn write_files_to_clipboard(hwnd: HWND, paths: &[String]) -> Result<(), String> {
+pub fn build_hdrop_bytes(paths: &[String]) -> Vec<u8> {
     // DROPFILES struct: 20 bytes (pFiles=20, pt.x=0, pt.y=0, fNC=0, fWide=1)
     let mut payload = Vec::new();
     payload.extend_from_slice(&20u32.to_le_bytes());
@@ -610,6 +610,11 @@ pub fn write_files_to_clipboard(hwnd: HWND, paths: &[String]) -> Result<(), Stri
         payload.extend_from_slice(&0u16.to_le_bytes());
     }
     payload.extend_from_slice(&0u16.to_le_bytes()); // double-null terminator
+    payload
+}
+
+pub fn write_files_to_clipboard(hwnd: HWND, paths: &[String]) -> Result<(), String> {
+    let payload = build_hdrop_bytes(paths);
 
     mark_self_write_begin();
     let res = (|| -> Result<(), String> {

@@ -813,3 +813,35 @@ pub fn icon_tag(
         fill_circle(rt, cx - 2.4, cy - 1.6, 0.9, color);
     }
 }
+
+pub fn icon_layers(
+    rt: &ID2D1RenderTarget,
+    style: &ID2D1StrokeStyle,
+    cx: f32,
+    cy: f32,
+    color: D2D1_COLOR_F,
+    active: bool,
+) {
+    // Stacked window / always-on-top indicator
+    let back = rrect(cx - 2.2, cy - 4.8, cx + 5.2, cy + 2.0, 1.5);
+    stroke_round_rect(rt, back, color, 1.15);
+    let front = rrect(cx - 5.2, cy - 2.0, cx + 2.2, cy + 4.8, 1.5);
+    if active {
+        fill_round_rect(rt, front, color);
+    } else {
+        stroke_round_rect(rt, front, color, 1.25);
+        draw_line_styled(rt, cx - 3.0, cy + 0.3, cx, cy + 0.3, color, 1.0, Some(style));
+    }
+}
+
+pub fn icon_edit(
+    rt: &ID2D1RenderTarget,
+    style: &ID2D1StrokeStyle,
+    cx: f32,
+    cy: f32,
+    color: D2D1_COLOR_F,
+) {
+    draw_line_styled(rt, cx - 4.0, cy + 4.0, cx + 3.6, cy - 3.6, color, 1.45, Some(style));
+    draw_line_styled(rt, cx - 4.6, cy + 4.6, cx - 2.4, cy + 3.8, color, 1.2, Some(style));
+    draw_line_styled(rt, cx + 1.8, cy - 4.2, cx + 4.2, cy - 1.8, color, 1.25, Some(style));
+}

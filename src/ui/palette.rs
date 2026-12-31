@@ -1,10 +1,11 @@
 use crate::model::{compact_whitespace, AppEvent, ClipItem, ClipKind, Tab};
 use crate::theme::{rgba, with_alpha, Theme};
+use crate::transform::TextTransform;
 use crate::ui::d2d::{
     apply_acrylic_glass, draw_bitmap_rounded, draw_line, draw_text, fill_circle, fill_glass_surface,
-    fill_round_rect, icon_check, icon_close, icon_folder, icon_image, icon_pin, icon_plus,
-    icon_search, icon_snip, icon_tag, rect, rrect, stroke_round_rect, stroke_specular_round_rect,
-    D2dContext, ThumbCache, MAX_THUMB_CACHE,
+    fill_round_rect, icon_check, icon_close, icon_folder, icon_image, icon_layers, icon_pin,
+    icon_plus, icon_search, icon_snip, icon_tag, rect, rrect, stroke_round_rect,
+    stroke_specular_round_rect, D2dContext, ThumbCache, MAX_THUMB_CACHE,
 };
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -23,21 +24,23 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_ESCAPE, VK_RETURN, VK_SHIFT, VK_SPACE,
-    VK_TAB, VK_UP,
+    GetKeyState, ReleaseCapture, SetCapture, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_ESCAPE,
+    VK_RETURN, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, GetCursorPos,
     GetWindowLongPtrW, GetWindowRect, KillTimer, LoadCursorW, RegisterClassW, SetForegroundWindow,
     SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
     TrackPopupMenu, CREATESTRUCTW, GWLP_USERDATA, HMENU, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT,
-    HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, HWND_TOPMOST, IDC_ARROW,
-    LWA_ALPHA, MA_ACTIVATE, MA_NOACTIVATE, MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING,
-    MF_UNCHECKED, MINMAXINFO, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, TPM_LEFTALIGN,
-    TPM_RETURNCMD, TPM_RIGHTBUTTON, TPM_TOPALIGN, WA_INACTIVE, WM_ACTIVATE, WM_CHAR, WM_CREATE,
-    WM_DESTROY, WM_DPICHANGED, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDOWN,
-    WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_PAINT, WM_RBUTTONUP, WM_SIZE,
-    WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, HWND_NOTOPMOST,
+    HWND_TOPMOST, IDC_ARROW, LWA_ALPHA, MA_ACTIVATE, MA_NOACTIVATE, MF_CHECKED, MF_POPUP,
+    MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MINMAXINFO, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+    TPM_TOPALIGN, WA_INACTIVE, WM_ACTIVATE, WM_CAPTURECHANGED, WM_CHAR, WM_CREATE, WM_DESTROY,
+    WM_DPICHANGED, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_PAINT,
+    WM_RBUTTONUP, WM_SIZE, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_POPUP,
 };
 
 const PALETTE_CLASS: &str = "MultiCopyPaletteWindow";
@@ -74,10 +77,35 @@ const CMD_PASTE_PLAIN: usize = 2;
 const CMD_TOGGLE_QUEUE: usize = 3;
 const CMD_TOGGLE_PIN: usize = 4;
 const CMD_DELETE: usize = 5;
+const CMD_PREVIEW: usize = 6;
+const CMD_COPY_OCR: usize = 7;
+const CMD_EDIT: usize = 8;
 const CMD_CAT_NONE: usize = 10;
 const CMD_CAT_NEW: usize = 11;
+const CMD_TRANSFORM_CLEAN_URL: usize = 20;
+const CMD_TRANSFORM_SINGLE_LINE: usize = 21;
+const CMD_TRANSFORM_TRIM: usize = 22;
+const CMD_TRANSFORM_UPPER: usize = 23;
+const CMD_TRANSFORM_LOWER: usize = 24;
+const CMD_TRANSFORM_TITLE: usize = 25;
+const CMD_TRANSFORM_JSON: usize = 26;
 const CMD_CAT_BASE: usize = 100;
 const CMD_REMOVE_CAT: usize = 200;
+const CMD_NEW_SNIPPET: usize = 201;
+
+const DRAG_START_PX: f32 = 7.0;
+
+#[derive(Clone)]
+struct RowDragState {
+    clip_id: i64,
+    label: String,
+    start_x: f32,
+    start_y: f32,
+    cur_x: f32,
+    cur_y: f32,
+    dragging: bool,
+    drop_cat: Option<Option<usize>>,
+}
 
 #[inline]
 fn ease_out_cubic(t: f32) -> f32 {
@@ -95,6 +123,7 @@ enum HoverAction {
     FilterSaved,
     FilterImages,
     SnipBtn,
+    AlwaysOnTopBtn,
     CloseBtn,
     CategoryPill(Option<usize>),
     AddCategoryBtn,
@@ -124,6 +153,8 @@ pub struct PaletteWindow {
     base_y_px: i32,
     visible: bool,
     is_focused: bool,
+    always_on_top: bool,
+    row_drag: Option<RowDragState>,
     pub tab: Tab,
     pub search: String,
     categories: Vec<String>,
@@ -161,6 +192,7 @@ impl PaletteWindow {
         width_dip: f32,
         height_dip: f32,
         categories: Vec<String>,
+        always_on_top: bool,
         on_event: Box<dyn FnMut(AppEvent)>,
         on_query: Box<
             dyn FnMut(Tab, Option<&str>, &str) -> (Vec<ClipItem>, (usize, usize, usize, usize)),
@@ -200,6 +232,8 @@ impl PaletteWindow {
                 base_y_px: 0,
                 visible: false,
                 is_focused: false,
+                always_on_top,
+                row_drag: None,
                 tab: Tab::All,
                 search: String::new(),
                 categories,
@@ -226,8 +260,13 @@ impl PaletteWindow {
                 on_query,
             });
 
+            let ex_style = if always_on_top {
+                WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED
+            } else {
+                WS_EX_TOOLWINDOW | WS_EX_LAYERED
+            };
             let hwnd = CreateWindowExW(
-                WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED,
+                ex_style,
                 PCWSTR(class_w.as_ptr()),
                 PCWSTR::null(),
                 WS_POPUP,
@@ -252,6 +291,67 @@ impl PaletteWindow {
 
     pub fn is_visible(&self) -> bool {
         self.visible && !matches!(self.fade_state, FadeState::Closing { .. })
+    }
+
+    pub fn hwnd(&self) -> HWND {
+        self.hwnd
+    }
+
+    pub fn is_always_on_top(&self) -> bool {
+        self.always_on_top
+    }
+
+    pub fn z_order(&self) -> HWND {
+        if self.always_on_top {
+            HWND_TOPMOST
+        } else {
+            HWND_NOTOPMOST
+        }
+    }
+
+    pub fn set_always_on_top(&mut self, on_top: bool) {
+        self.always_on_top = on_top;
+        unsafe {
+            let _ = SetWindowPos(
+                self.hwnd,
+                self.z_order(),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
+        if self.visible {
+            self.render();
+        }
+    }
+
+    pub fn bring_to_front(&mut self) {
+        unsafe {
+            let _ = SetWindowPos(
+                self.hwnd,
+                self.z_order(),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+            );
+            let _ = SetForegroundWindow(self.hwnd);
+        }
+        self.is_focused = true;
+        if self.visible {
+            self.render();
+        }
+    }
+
+    pub fn window_rect_px(&self) -> RECT {
+        let mut wr = RECT::default();
+        unsafe {
+            let _ = GetWindowRect(self.hwnd, &mut wr);
+        }
+        wr
     }
 
     pub fn set_paused(&mut self, paused: bool) {
@@ -417,7 +517,7 @@ impl PaletteWindow {
             let _ = SetLayeredWindowAttributes(self.hwnd, COLORREF(0), 28, LWA_ALPHA);
             let _ = SetWindowPos(
                 self.hwnd,
-                HWND_TOPMOST,
+                self.z_order(),
                 x,
                 y + start_offset,
                 w_px,
@@ -448,6 +548,8 @@ impl PaletteWindow {
         self.creating_category = false;
         self.new_cat_input.clear();
         self.pending_assign_clip = None;
+        self.row_drag = None;
+        (self.on_event)(AppEvent::ClosePeek);
         self.fade_state = FadeState::Closing { duration_ms: 135.0 };
         self.fade_start = Instant::now();
         self.last_tick = Instant::now();
@@ -459,6 +561,7 @@ impl PaletteWindow {
         self.is_focused = false;
         self.fade_state = FadeState::Idle;
         self.pasted_flash = None;
+        self.row_drag = None;
         self.stop_anim();
         self.rt = None;
         self.thumbs.clear();
@@ -544,7 +647,7 @@ impl PaletteWindow {
                     let _ = SetLayeredWindowAttributes(self.hwnd, COLORREF(0), alpha, LWA_ALPHA);
                     let _ = SetWindowPos(
                         self.hwnd,
-                        HWND_TOPMOST,
+                        self.z_order(),
                         self.base_x_px,
                         self.base_y_px + offset,
                         0,
@@ -567,7 +670,7 @@ impl PaletteWindow {
                     let _ = SetLayeredWindowAttributes(self.hwnd, COLORREF(0), alpha, LWA_ALPHA);
                     let _ = SetWindowPos(
                         self.hwnd,
-                        HWND_TOPMOST,
+                        self.z_order(),
                         self.base_x_px,
                         self.base_y_px + offset,
                         0,
@@ -640,20 +743,21 @@ impl PaletteWindow {
         }
     }
 
-    /// Returns `(pin, img, snip, close)` header button rects.
-    fn header_btn_rects(&self) -> (D2D_RECT_F, D2D_RECT_F, D2D_RECT_F, D2D_RECT_F) {
+    /// Returns `(pin, img, snip, on_top, close)` header button rects.
+    fn header_btn_rects(&self) -> (D2D_RECT_F, D2D_RECT_F, D2D_RECT_F, D2D_RECT_F, D2D_RECT_F) {
         let w = self.width_dip;
         let top = HEADER_TOP + (HEADER_H - 28.0) * 0.5;
         let bot = top + 28.0;
-        let close = rect(w - 36.0, top, w - 8.0, bot);
-        let snip = rect(close.left - 32.0, top, close.left - 4.0, bot);
-        let img = rect(snip.left - 32.0, top, snip.left - 4.0, bot);
-        let pin = rect(img.left - 32.0, top, img.left - 4.0, bot);
-        (pin, img, snip, close)
+        let close = rect(w - 34.0, top, w - 8.0, bot);
+        let on_top = rect(close.left - 28.0, top, close.left - 2.0, bot);
+        let snip = rect(on_top.left - 28.0, top, on_top.left - 2.0, bot);
+        let img = rect(snip.left - 28.0, top, snip.left - 2.0, bot);
+        let pin = rect(img.left - 28.0, top, img.left - 2.0, bot);
+        (pin, img, snip, on_top, close)
     }
 
     fn search_box_rect(&self) -> D2D_RECT_F {
-        let (pin, _, _, _) = self.header_btn_rects();
+        let (pin, _, _, _, _) = self.header_btn_rects();
         rect(10.0, HEADER_TOP + 2.0, pin.left - 6.0, HEADER_BOT - 2.0)
     }
 
@@ -709,9 +813,12 @@ impl PaletteWindow {
     }
 
     fn hit_test(&self, x: f32, y: f32) -> Option<HoverAction> {
-        let (pin_r, img_r, snip_r, close_r) = self.header_btn_rects();
+        let (pin_r, img_r, snip_r, top_r, close_r) = self.header_btn_rects();
         if in_rect(x, y, close_r) {
             return Some(HoverAction::CloseBtn);
+        }
+        if in_rect(x, y, top_r) {
+            return Some(HoverAction::AlwaysOnTopBtn);
         }
         if in_rect(x, y, snip_r) {
             return Some(HoverAction::SnipBtn);
@@ -822,7 +929,7 @@ impl PaletteWindow {
             let header_cy = HEADER_TOP + HEADER_H * 0.5;
             icon_search(&base, stroke, 24.0, header_cy, t.text_muted);
 
-            let (pin_r, img_r, snip_r, close_r) = self.header_btn_rects();
+            let (pin_r, img_r, snip_r, top_r, close_r) = self.header_btn_rects();
             let input_l = 42.0;
             let input_r = pin_r.left - 8.0;
 
@@ -986,6 +1093,43 @@ impl PaletteWindow {
                 if snip_hov { t.accent_fg } else { t.text_muted },
             );
 
+            let top_hov = self.hover == Some(HoverAction::AlwaysOnTopBtn);
+            if self.always_on_top || top_hov {
+                let rr = rrect(top_r.left, top_r.top, top_r.right, top_r.bottom, 7.0);
+                fill_round_rect(
+                    &base,
+                    rr,
+                    if self.always_on_top {
+                        t.accent_soft
+                    } else {
+                        t.row_hover
+                    },
+                );
+                if self.always_on_top {
+                    stroke_specular_round_rect(
+                        &base,
+                        rr,
+                        t.specular_ctrl_top,
+                        t.specular_ctrl_bot,
+                        0.75,
+                    );
+                }
+            }
+            icon_layers(
+                &base,
+                stroke,
+                (top_r.left + top_r.right) * 0.5,
+                header_cy,
+                if self.always_on_top {
+                    t.accent_fg
+                } else if top_hov {
+                    t.text_primary
+                } else {
+                    t.text_muted
+                },
+                self.always_on_top,
+            );
+
             let close_hov = self.hover == Some(HoverAction::CloseBtn);
             if close_hov {
                 fill_round_rect(
@@ -1019,8 +1163,17 @@ impl PaletteWindow {
                         .unwrap_or(false),
                 };
                 let is_hov = self.hover == Some(HoverAction::CategoryPill(idx));
+                let is_drop = self
+                    .row_drag
+                    .as_ref()
+                    .filter(|d| d.dragging)
+                    .and_then(|d| d.drop_cat)
+                    == Some(idx);
                 let rr = rrect(r.left, r.top, r.right, r.bottom, 11.0);
-                if is_active {
+                if is_drop {
+                    fill_round_rect(&base, rr, with_alpha(t.accent, 0.36));
+                    stroke_round_rect(&base, rr, t.accent_fg, 1.35);
+                } else if is_active {
                     fill_round_rect(&base, rr, t.accent_soft);
                     stroke_specular_round_rect(
                         &base,
@@ -1522,6 +1675,23 @@ impl PaletteWindow {
             draw_line(&base, w - 12.0, h - 5.0, w - 5.0, h - 12.0, gc, 1.15);
             draw_line(&base, w - 8.5, h - 5.0, w - 5.0, h - 8.5, gc, 1.15);
 
+            // Subtle floating pill when dragging a clip toward a category or outside the window
+            if let Some(drag) = &self.row_drag {
+                if drag.dragging {
+                    let pill_w = (self
+                        .d2d
+                        .measure_text_width(&drag.label, &self.d2d.fmt_badge)
+                        + 22.0)
+                        .clamp(72.0, 200.0);
+                    let px = (drag.cur_x + 12.0).clamp(8.0, (w - pill_w - 8.0).max(8.0));
+                    let py = (drag.cur_y - 14.0).clamp(8.0, (h - 28.0).max(8.0));
+                    let g_rr = rrect(px, py, px + pill_w, py + 24.0, 12.0);
+                    fill_round_rect(&base, g_rr, with_alpha(t.toolbar_bg, 0.92));
+                    stroke_round_rect(&base, g_rr, t.accent_fg, 1.0);
+                    draw_text(&base, &drag.label, &self.d2d.fmt_badge, g_rr.rect, t.text_primary);
+                }
+            }
+
             if rt.EndDraw(None, None).is_err() {
                 self.rt = None;
             }
@@ -1605,6 +1775,19 @@ impl PaletteWindow {
             };
             append_menu_item(menu, CMD_PASTE, "Paste", None);
             append_menu_item(menu, CMD_PASTE_PLAIN, "Paste as Plain Text", None);
+            append_menu_item(menu, CMD_PREVIEW, "Preview\tCtrl+Space", None);
+            if item.kind == ClipKind::Image
+                && item
+                    .ocr_text
+                    .as_deref()
+                    .map(|s| !s.trim().is_empty())
+                    .unwrap_or(false)
+            {
+                append_menu_item(menu, CMD_COPY_OCR, "Copy OCR Text", None);
+            }
+            if item.kind == ClipKind::Text {
+                append_menu_item(menu, CMD_EDIT, "Edit Clip…", None);
+            }
             append_menu_item(
                 menu,
                 CMD_TOGGLE_QUEUE,
@@ -1626,6 +1809,22 @@ impl PaletteWindow {
                 None,
             );
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+
+            if item.kind == ClipKind::Text {
+                if let Ok(tsub) = CreatePopupMenu() {
+                    append_menu_item(tsub, CMD_TRANSFORM_CLEAN_URL, "Clean URL", None);
+                    append_menu_item(tsub, CMD_TRANSFORM_SINGLE_LINE, "Single Line", None);
+                    append_menu_item(tsub, CMD_TRANSFORM_TRIM, "Trim Whitespace", None);
+                    let _ = AppendMenuW(tsub, MF_SEPARATOR, 0, PCWSTR::null());
+                    append_menu_item(tsub, CMD_TRANSFORM_UPPER, "UPPERCASE", None);
+                    append_menu_item(tsub, CMD_TRANSFORM_LOWER, "lowercase", None);
+                    append_menu_item(tsub, CMD_TRANSFORM_TITLE, "Title Case", None);
+                    let _ = AppendMenuW(tsub, MF_SEPARATOR, 0, PCWSTR::null());
+                    append_menu_item(tsub, CMD_TRANSFORM_JSON, "Format JSON", None);
+                    let label: Vec<u16> = "Transform\0".encode_utf16().collect();
+                    let _ = AppendMenuW(menu, MF_POPUP, tsub.0 as usize, PCWSTR(label.as_ptr()));
+                }
+            }
 
             if let Ok(sub) = CreatePopupMenu() {
                 append_menu_item(
@@ -1670,6 +1869,37 @@ impl PaletteWindow {
             match id {
                 CMD_PASTE => self.trigger_paste(item.id, false),
                 CMD_PASTE_PLAIN => self.trigger_paste(item.id, true),
+                CMD_PREVIEW => (self.on_event)(AppEvent::OpenPeek { id: item.id }),
+                CMD_COPY_OCR => (self.on_event)(AppEvent::CopyOcrText { id: item.id }),
+                CMD_EDIT => (self.on_event)(AppEvent::OpenEditClip { id: item.id }),
+                CMD_TRANSFORM_CLEAN_URL => (self.on_event)(AppEvent::TransformPaste {
+                    id: item.id,
+                    transform: TextTransform::CleanUrl,
+                }),
+                CMD_TRANSFORM_SINGLE_LINE => (self.on_event)(AppEvent::TransformPaste {
+                    id: item.id,
+                    transform: TextTransform::SingleLine,
+                }),
+                CMD_TRANSFORM_TRIM => (self.on_event)(AppEvent::TransformPaste {
+                    id: item.id,
+                    transform: TextTransform::TrimWhitespace,
+                }),
+                CMD_TRANSFORM_UPPER => (self.on_event)(AppEvent::TransformPaste {
+                    id: item.id,
+                    transform: TextTransform::UpperCase,
+                }),
+                CMD_TRANSFORM_LOWER => (self.on_event)(AppEvent::TransformPaste {
+                    id: item.id,
+                    transform: TextTransform::LowerCase,
+                }),
+                CMD_TRANSFORM_TITLE => (self.on_event)(AppEvent::TransformPaste {
+                    id: item.id,
+                    transform: TextTransform::TitleCase,
+                }),
+                CMD_TRANSFORM_JSON => (self.on_event)(AppEvent::TransformPaste {
+                    id: item.id,
+                    transform: TextTransform::FormatJson,
+                }),
                 CMD_TOGGLE_QUEUE => (self.on_event)(AppEvent::ToggleQueue { id: item.id }),
                 CMD_TOGGLE_PIN => (self.on_event)(AppEvent::TogglePin { id: item.id }),
                 CMD_DELETE => (self.on_event)(AppEvent::DeleteClip { id: item.id }),
@@ -1691,15 +1921,21 @@ impl PaletteWindow {
         }
     }
 
-    fn show_category_context_menu(&mut self, cat_idx: usize) {
-        let Some(name) = self.categories.get(cat_idx).cloned() else {
-            return;
-        };
+    fn show_category_context_menu(&mut self, cat_idx: Option<usize>) {
+        let name = cat_idx.and_then(|i| self.categories.get(i).cloned());
         unsafe {
             let Ok(menu) = CreatePopupMenu() else {
                 return;
             };
-            append_menu_item(menu, CMD_REMOVE_CAT, &format!("Remove \"{name}\""), None);
+            let new_lbl = match &name {
+                Some(n) => format!("New Snippet in \"{n}\"…"),
+                None => "New Snippet…".to_string(),
+            };
+            append_menu_item(menu, CMD_NEW_SNIPPET, &new_lbl, None);
+            if let Some(n) = &name {
+                let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+                append_menu_item(menu, CMD_REMOVE_CAT, &format!("Remove \"{n}\""), None);
+            }
             let mut pt = POINT::default();
             let _ = GetCursorPos(&mut pt);
             let _ = SetForegroundWindow(self.hwnd);
@@ -1713,8 +1949,43 @@ impl PaletteWindow {
                 None,
             );
             let _ = DestroyMenu(menu);
-            if cmd.0 as usize == CMD_REMOVE_CAT {
-                (self.on_event)(AppEvent::RemoveCategory { name });
+            match cmd.0 as usize {
+                CMD_NEW_SNIPPET => {
+                    (self.on_event)(AppEvent::OpenNewSnippet { category: name });
+                }
+                CMD_REMOVE_CAT => {
+                    if let Some(n) = name {
+                        (self.on_event)(AppEvent::RemoveCategory { name: n });
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn show_empty_context_menu(&mut self) {
+        unsafe {
+            let Ok(menu) = CreatePopupMenu() else {
+                return;
+            };
+            append_menu_item(menu, CMD_NEW_SNIPPET, "New Snippet…\tCtrl+N", None);
+            let mut pt = POINT::default();
+            let _ = GetCursorPos(&mut pt);
+            let _ = SetForegroundWindow(self.hwnd);
+            let cmd = TrackPopupMenu(
+                menu,
+                TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RETURNCMD | TPM_RIGHTBUTTON,
+                pt.x,
+                pt.y,
+                0,
+                self.hwnd,
+                None,
+            );
+            let _ = DestroyMenu(menu);
+            if cmd.0 as usize == CMD_NEW_SNIPPET {
+                (self.on_event)(AppEvent::OpenNewSnippet {
+                    category: self.active_category.clone(),
+                });
             }
         }
     }
@@ -1771,6 +2042,9 @@ impl PaletteWindow {
             HoverAction::SnipBtn => {
                 self.finish_hide();
                 (self.on_event)(AppEvent::StartSnip);
+            }
+            HoverAction::AlwaysOnTopBtn => {
+                (self.on_event)(AppEvent::ToggleAlwaysOnTop);
             }
             HoverAction::CloseBtn => {
                 self.hide();
@@ -1849,6 +2123,9 @@ impl PaletteWindow {
                     self.hover_alpha = 0.25;
                     self.ensure_selected_visible();
                     self.render();
+                    if let Some(item) = self.items.get(self.selected_idx) {
+                        (self.on_event)(AppEvent::SyncPeek { id: item.id });
+                    }
                 }
             }
             x if x == VK_DOWN.0 => {
@@ -1857,6 +2134,9 @@ impl PaletteWindow {
                     self.hover_alpha = 0.25;
                     self.ensure_selected_visible();
                     self.render();
+                    if let Some(item) = self.items.get(self.selected_idx) {
+                        (self.on_event)(AppEvent::SyncPeek { id: item.id });
+                    }
                 }
             }
             x if x == VK_TAB.0 => {
@@ -1894,6 +2174,21 @@ impl PaletteWindow {
                     let id = item.id;
                     (self.on_event)(AppEvent::DeleteClip { id });
                 }
+            }
+            x if x == VK_SPACE.0 && ctrl => {
+                if let Some(item) = self.items.get(self.selected_idx) {
+                    (self.on_event)(AppEvent::OpenPeek { id: item.id });
+                }
+            }
+            x if x == b'P' as u16 && ctrl => {
+                if let Some(item) = self.items.get(self.selected_idx) {
+                    (self.on_event)(AppEvent::OpenPeek { id: item.id });
+                }
+            }
+            x if x == b'N' as u16 && ctrl => {
+                (self.on_event)(AppEvent::OpenNewSnippet {
+                    category: self.active_category.clone(),
+                });
             }
             x if x == VK_SPACE.0 && self.search.is_empty() => {
                 if let Some(item) = self.items.get(self.selected_idx) {
@@ -2108,7 +2403,7 @@ unsafe extern "system" fn palette_wndproc(
                 this.base_y_px = suggested.top;
                 let _ = SetWindowPos(
                     hwnd,
-                    HWND_TOPMOST,
+                    this.z_order(),
                     suggested.left,
                     suggested.top,
                     suggested.right - suggested.left,
@@ -2124,6 +2419,41 @@ unsafe extern "system" fn palette_wndproc(
             }
             WM_MOUSEMOVE => {
                 let (x, y) = mouse_dip(lparam, this.dpi);
+                if let Some(mut drag) = this.row_drag.take() {
+                    let dx = x - drag.start_x;
+                    let dy = y - drag.start_y;
+                    if !drag.dragging && dx * dx + dy * dy >= DRAG_START_PX * DRAG_START_PX {
+                        drag.dragging = true;
+                    }
+                    drag.cur_x = x;
+                    drag.cur_y = y;
+                    if drag.dragging {
+                        let outside =
+                            x < 0.0 || y < 0.0 || x > this.width_dip || y > this.height_dip;
+                        if outside {
+                            let clip_id = drag.clip_id;
+                            let _ = ReleaseCapture();
+                            this.render();
+                            (this.on_event)(AppEvent::StartDragOut { id: clip_id });
+                            return LRESULT(0);
+                        }
+                        drag.drop_cat = if y >= CAT_BAR_TOP && y < LIST_TOP {
+                            let (pills, _) = this.category_pill_layout();
+                            pills
+                                .into_iter()
+                                .find(|(_, _, r)| in_rect(x, y, *r))
+                                .map(|(idx, _, _)| idx)
+                        } else {
+                            None
+                        };
+                        this.row_drag = Some(drag);
+                        this.render();
+                        return LRESULT(0);
+                    }
+                    this.row_drag = Some(drag);
+                    return LRESULT(0);
+                }
+
                 let hit = this.hit_test(x, y);
                 if hit != this.hover {
                     this.hover = hit;
@@ -2141,7 +2471,60 @@ unsafe extern "system" fn palette_wndproc(
             WM_LBUTTONDOWN => {
                 let (x, y) = mouse_dip(lparam, this.dpi);
                 if let Some(action) = this.hit_test(x, y) {
+                    if let HoverAction::Row(i) = action {
+                        if let Some(item) = this.items.get(i) {
+                            let lbl = item.toast_label();
+                            this.row_drag = Some(RowDragState {
+                                clip_id: item.id,
+                                label: lbl,
+                                start_x: x,
+                                start_y: y,
+                                cur_x: x,
+                                cur_y: y,
+                                dragging: false,
+                                drop_cat: None,
+                            });
+                            SetCapture(hwnd);
+                            return LRESULT(0);
+                        }
+                    }
                     this.handle_click(action);
+                }
+                return LRESULT(0);
+            }
+            WM_LBUTTONUP => {
+                if let Some(drag) = this.row_drag.take() {
+                    let _ = ReleaseCapture();
+                    if drag.dragging {
+                        if let Some(opt_idx) = drag.drop_cat {
+                            let category =
+                                opt_idx.and_then(|ci| this.categories.get(ci).cloned());
+                            (this.on_event)(AppEvent::SetCategory {
+                                id: drag.clip_id,
+                                category,
+                            });
+                        }
+                        this.render();
+                    } else {
+                        let shift = is_down(VK_SHIFT.0);
+                        this.trigger_paste(drag.clip_id, shift);
+                    }
+                    return LRESULT(0);
+                }
+                return LRESULT(0);
+            }
+            WM_CAPTURECHANGED => {
+                if this.row_drag.take().is_some() {
+                    this.render();
+                }
+                return LRESULT(0);
+            }
+            WM_MBUTTONUP => {
+                let (x, y) = mouse_dip(lparam, this.dpi);
+                if let Some(HoverAction::Row(i)) = this.hit_test(x, y) {
+                    if let Some(item) = this.items.get(i) {
+                        (this.on_event)(AppEvent::OpenPeek { id: item.id });
+                    }
                 }
                 return LRESULT(0);
             }
@@ -2157,8 +2540,11 @@ unsafe extern "system" fn palette_wndproc(
                     ) => {
                         this.show_row_context_menu(i);
                     }
-                    Some(HoverAction::CategoryPill(Some(ci))) => {
+                    Some(HoverAction::CategoryPill(ci)) => {
                         this.show_category_context_menu(ci);
+                    }
+                    None if y >= LIST_TOP && y < this.list_bottom() => {
+                        this.show_empty_context_menu();
                     }
                     _ => {}
                 }

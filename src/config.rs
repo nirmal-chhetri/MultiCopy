@@ -52,6 +52,8 @@ pub struct Settings {
     pub palette_h: f32,
     #[serde(default = "default_categories")]
     pub categories: Vec<String>,
+    #[serde(default = "default_true")]
+    pub always_on_top: bool,
 }
 
 impl Default for Settings {
@@ -70,6 +72,7 @@ impl Default for Settings {
             palette_w: default_palette_w(),
             palette_h: default_palette_h(),
             categories: default_categories(),
+            always_on_top: true,
         }
     }
 }

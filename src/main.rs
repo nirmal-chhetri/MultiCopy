@@ -3,10 +3,12 @@
 mod capture;
 mod clipboard;
 mod config;
+mod drag_out;
 mod model;
 mod ocr;
 mod storage;
 mod theme;
+mod transform;
 mod tray;
 mod ui;
 
@@ -30,6 +32,7 @@ use crate::tray::{
 use crate::ui::d2d::D2dContext;
 use crate::ui::edge_drop::{download_image_bytes_winhttp, EdgeDropShelf, WM_EDGE_ARM, WM_EDGE_DISARM};
 use crate::ui::palette::PaletteWindow;
+use crate::ui::peek::PeekWindow;
 use crate::ui::snip_overlay::SnipOverlay;
 use crate::ui::toast::ToastWindow;
 use std::cell::RefCell;
@@ -228,6 +231,7 @@ struct UiBundle {
     theme: Theme,
     d2d: Option<Rc<D2dContext>>,
     palette: Option<Box<PaletteWindow>>,
+    peek: Option<Box<PeekWindow>>,
     snip: Option<Box<SnipOverlay>>,
     toast: Option<Box<ToastWindow>>,
     edge_drop: EdgeDropShelf,
@@ -247,7 +251,7 @@ impl UiBundle {
     fn ensure_palette(&mut self) -> Result<&mut PaletteWindow, String> {
         if self.palette.is_none() {
             let d2d = self.ensure_d2d()?;
-            let (msg_hwnd, saved_pos, w, h, cats, paused) = {
+            let (msg_hwnd, saved_pos, w, h, cats, paused, on_top) = {
                 let c = self.core.borrow();
                 let pos = match (c.settings.palette_x, c.settings.palette_y) {
                     (Some(x), Some(y)) => Some((x, y)),
@@ -260,6 +264,7 @@ impl UiBundle {
                     c.settings.palette_h,
                     merged_categories(&c.settings, &c.storage),
                     c.settings.pause_capture,
+                    c.settings.always_on_top,
                 )
             };
             let palette_event_tx = self.event_tx.clone();
@@ -272,6 +277,7 @@ impl UiBundle {
                 w,
                 h,
                 cats,
+                on_top,
                 Box::new(move |evt| {
                     let _ = palette_event_tx.send(evt);
                     unsafe {
@@ -292,6 +298,35 @@ impl UiBundle {
             self.palette = Some(palette);
         }
         Ok(self.palette.as_mut().unwrap())
+    }
+
+    fn ensure_peek(&mut self) -> Result<&mut PeekWindow, String> {
+        if self.peek.is_none() {
+            let d2d = self.ensure_d2d()?;
+            let (msg_hwnd, blobs_dir, on_top) = {
+                let c = self.core.borrow();
+                (
+                    c.msg_hwnd,
+                    c.storage.paths().blobs_dir.clone(),
+                    c.settings.always_on_top,
+                )
+            };
+            let peek_tx = self.event_tx.clone();
+            let peek = PeekWindow::new(
+                d2d,
+                blobs_dir,
+                self.theme,
+                on_top,
+                Box::new(move |evt| {
+                    let _ = peek_tx.send(evt);
+                    unsafe {
+                        let _ = PostMessageW(msg_hwnd, WM_APP_EVENT, WPARAM(0), LPARAM(0));
+                    }
+                }),
+            )?;
+            self.peek = Some(peek);
+        }
+        Ok(self.peek.as_mut().unwrap())
     }
 
     fn ensure_snip(&mut self) -> Result<&mut SnipOverlay, String> {
@@ -441,6 +476,7 @@ fn run_app() -> Result<(), String> {
         theme,
         d2d: None,
         palette: None,
+        peek: None,
         snip: None,
         toast: None,
         edge_drop,
@@ -634,8 +670,15 @@ fn handle_event(bundle: &mut UiBundle, event: AppEvent) {
     match event {
         AppEvent::OpenPalette => {
             if bundle.palette_visible() {
+                let bring_front = bundle.palette.as_ref().map(|p| {
+                    !p.is_always_on_top() && unsafe { GetForegroundWindow() != p.hwnd() }
+                }).unwrap_or(false);
                 if let Some(palette) = bundle.palette.as_mut() {
-                    palette.hide();
+                    if bring_front {
+                        palette.bring_to_front();
+                    } else {
+                        palette.hide();
+                    }
                 }
             } else {
                 unsafe {
@@ -857,7 +900,19 @@ fn handle_event(bundle: &mut UiBundle, event: AppEvent) {
                 (item, c.storage.paths().blobs_dir.clone(), c.msg_hwnd)
             };
             if let Some(item) = clip_opt {
-                if write_clip_to_clipboard(msg_hwnd, &item, &blobs_dir, plain_text).is_ok() {
+                let write_res = if item.kind == ClipKind::Text {
+                    let raw = item.text_content.as_deref().unwrap_or("");
+                    let expanded = transform::expand_snippet_tokens(raw);
+                    let html = if plain_text || expanded != raw {
+                        None
+                    } else {
+                        item.html_content.as_deref()
+                    };
+                    write_text_to_clipboard(msg_hwnd, &expanded, html)
+                } else {
+                    write_clip_to_clipboard(msg_hwnd, &item, &blobs_dir, plain_text)
+                };
+                if write_res.is_ok() {
                     if !paste_into_target(last_external_hwnd(), OWN_PID.load(Ordering::Relaxed)) {
                         bundle.show_toast(Some("Copied"), "Ready to paste (Ctrl+V)", 1200);
                     }
@@ -977,6 +1032,204 @@ fn handle_event(bundle: &mut UiBundle, event: AppEvent) {
             c.settings.palette_h = h.clamp(280.0, 900.0);
             let _ = save_settings(&c.storage.paths().settings_path, &c.settings);
         }
+        AppEvent::ToggleAlwaysOnTop => {
+            let on_top = {
+                let mut c = bundle.core.borrow_mut();
+                c.settings.always_on_top = !c.settings.always_on_top;
+                let v = c.settings.always_on_top;
+                let _ = save_settings(&c.storage.paths().settings_path, &c.settings);
+                v
+            };
+            if let Some(palette) = bundle.palette.as_mut() {
+                palette.set_always_on_top(on_top);
+            }
+            if let Some(peek) = bundle.peek.as_mut() {
+                peek.set_always_on_top(on_top);
+            }
+            bundle.show_toast(
+                Some("Window"),
+                if on_top {
+                    "Pinned on top"
+                } else {
+                    "Background mode"
+                },
+                1300,
+            );
+        }
+        AppEvent::StartDragOut { id } => {
+            let (clip_opt, blobs_dir) = {
+                let c = bundle.core.borrow();
+                (
+                    c.storage.get_clip(id).ok().flatten(),
+                    c.storage.paths().blobs_dir.clone(),
+                )
+            };
+            if let Some(item) = clip_opt {
+                if let Err(err) = drag_out::start_clip_drag_out(&item, &blobs_dir) {
+                    bundle.show_toast(Some("Drag"), &err, 1500);
+                }
+            }
+        }
+        AppEvent::TransformPaste { id, transform } => {
+            let (clip_opt, msg_hwnd) = {
+                let c = bundle.core.borrow();
+                (c.storage.get_clip(id).ok().flatten(), c.msg_hwnd)
+            };
+            if let Some(item) = clip_opt {
+                let raw = item.text_content.as_deref().unwrap_or("");
+                match transform::apply_transform(raw, transform) {
+                    Ok(out) => {
+                        let expanded = transform::expand_snippet_tokens(&out);
+                        if write_text_to_clipboard(msg_hwnd, &expanded, None).is_ok() {
+                            if !paste_into_target(
+                                last_external_hwnd(),
+                                OWN_PID.load(Ordering::Relaxed),
+                            ) {
+                                bundle.show_toast(
+                                    Some(transform.label()),
+                                    "Copied — press Ctrl+V",
+                                    1300,
+                                );
+                            } else {
+                                bundle.show_toast(Some("Transform"), transform.label(), 1200);
+                            }
+                        }
+                    }
+                    Err(msg) => {
+                        bundle.show_toast(Some(transform.label()), &msg, 1600);
+                    }
+                }
+            }
+        }
+        AppEvent::CopyOcrText { id } => {
+            let (ocr_opt, msg_hwnd) = {
+                let c = bundle.core.borrow();
+                let txt = c
+                    .storage
+                    .get_clip(id)
+                    .ok()
+                    .flatten()
+                    .and_then(|it| it.ocr_text)
+                    .filter(|s| !s.trim().is_empty());
+                (txt, c.msg_hwnd)
+            };
+            if let Some(txt) = ocr_opt {
+                let _ = write_text_to_clipboard(msg_hwnd, txt.trim(), None);
+                bundle.show_toast(Some("OCR Copied"), "Text ready to paste", 1400);
+            } else {
+                bundle.show_toast(Some("OCR"), "No text detected yet", 1400);
+            }
+        }
+        AppEvent::UpdateClipText { id, text } => {
+            let res = bundle.core.borrow().storage.update_clip_text(id, &text);
+            match res {
+                Ok(()) => {
+                    bundle.refresh_palette_if_visible(true);
+                    bundle.show_toast(Some("Saved"), "Clip updated", 1300);
+                }
+                Err(msg) => {
+                    bundle.show_toast(Some("Edit"), &msg, 1800);
+                }
+            }
+        }
+        AppEvent::CreateSnippet { text, category } => {
+            let res = {
+                let c = bundle.core.borrow();
+                c.storage.insert_manual_snippet(
+                    &text,
+                    category.as_deref(),
+                    true,
+                    c.settings.max_unpinned_items,
+                )
+            };
+            match res {
+                Ok(_) => {
+                    bundle.refresh_palette_if_visible(false);
+                    bundle.show_toast(Some("Snippet"), "Saved to Vault", 1300);
+                }
+                Err(msg) => {
+                    bundle.show_toast(Some("Snippet"), &msg, 1800);
+                }
+            }
+        }
+        AppEvent::OpenPeek { id } => {
+            let (item_opt, pal_rect) = {
+                let c = bundle.core.borrow();
+                let it = c.storage.get_clip(id).ok().flatten();
+                let pr = bundle
+                    .palette
+                    .as_ref()
+                    .map(|p| p.window_rect_px())
+                    .unwrap_or_default();
+                (it, pr)
+            };
+            if let Some(item) = item_opt {
+                if let Ok(peek) = bundle.ensure_peek() {
+                    peek.show_preview(item, pal_rect);
+                }
+            }
+        }
+        AppEvent::SyncPeek { id } => {
+            let previewing = bundle
+                .peek
+                .as_ref()
+                .map(|p| p.is_previewing())
+                .unwrap_or(false);
+            if !previewing {
+                return;
+            }
+            let (item_opt, pal_rect) = {
+                let c = bundle.core.borrow();
+                let it = c.storage.get_clip(id).ok().flatten();
+                let pr = bundle
+                    .palette
+                    .as_ref()
+                    .map(|p| p.window_rect_px())
+                    .unwrap_or_default();
+                (it, pr)
+            };
+            if let Some(item) = item_opt {
+                if let Some(peek) = bundle.peek.as_mut() {
+                    peek.show_preview(item, pal_rect);
+                }
+            }
+        }
+        AppEvent::ClosePeek => {
+            if let Some(peek) = bundle.peek.as_mut() {
+                peek.hide();
+            }
+        }
+        AppEvent::OpenEditClip { id } => {
+            let (item_opt, pal_rect) = {
+                let c = bundle.core.borrow();
+                let it = c.storage.get_clip(id).ok().flatten();
+                let pr = bundle
+                    .palette
+                    .as_ref()
+                    .map(|p| p.window_rect_px())
+                    .unwrap_or_default();
+                (it, pr)
+            };
+            if let Some(item) = item_opt {
+                if item.kind == ClipKind::Text {
+                    let initial = item.text_content.unwrap_or_default();
+                    let cat = item.collection;
+                    if let Ok(peek) = bundle.ensure_peek() {
+                        peek.show_editor(Some(item.id), &initial, cat, pal_rect);
+                    }
+                }
+            }
+        }
+        AppEvent::OpenNewSnippet { category } => {
+            let pal_rect = bundle
+                .palette
+                .as_ref()
+                .map(|p| p.window_rect_px())
+                .unwrap_or_default();
+            if let Ok(peek) = bundle.ensure_peek() {
+                peek.show_editor(None, "", category, pal_rect);
+            }
+        }
         AppEvent::ClearQueue => {
             let _ = bundle.core.borrow().storage.clear_queue();
             bundle.refresh_palette_if_visible(true);
@@ -1004,6 +1257,7 @@ fn handle_event(bundle: &mut UiBundle, event: AppEvent) {
                 let merged: Vec<String> = items
                     .iter()
                     .filter_map(|it| it.plain_text_for_merge())
+                    .map(|s| transform::expand_snippet_tokens(&s))
                     .collect();
                 let joined = merged.join(&sep);
                 if write_text_to_clipboard(msg_hwnd, &joined, None).is_ok() {
@@ -1314,6 +1568,9 @@ unsafe extern "system" fn msg_wndproc(
                 bundle.edge_drop.set_theme(theme);
                 if let Some(palette) = bundle.palette.as_mut() {
                     palette.set_theme(theme);
+                }
+                if let Some(peek) = bundle.peek.as_mut() {
+                    peek.set_theme(theme);
                 }
                 if let Some(snip) = bundle.snip.as_mut() {
                     snip.set_theme(theme);

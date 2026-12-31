@@ -69,7 +69,12 @@ const DISARM_GRACE_MS: u32 = 280;
 static HOOK_MSG_HWND: AtomicIsize = AtomicIsize::new(0);
 static LBUTTON_DOWN: AtomicBool = AtomicBool::new(false);
 static EDGE_ARMED: AtomicBool = AtomicBool::new(false);
+static DRAG_OUT_SUPPRESSED: AtomicBool = AtomicBool::new(false);
 static DOWN_X: AtomicI32 = AtomicI32::new(0);
+
+pub fn set_drag_out_suppressed(suppressed: bool) {
+    DRAG_OUT_SUPPRESSED.store(suppressed, Ordering::SeqCst);
+}
 static DOWN_Y: AtomicI32 = AtomicI32::new(0);
 static DOWN_FG_HWND: AtomicIsize = AtomicIsize::new(0);
 static DOWN_FG_L: AtomicI32 = AtomicI32::new(0);
@@ -105,6 +110,9 @@ fn ease_out_cubic(t: f32) -> f32 {
 
 unsafe extern "system" fn mouse_ll_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code >= 0 {
+        if DRAG_OUT_SUPPRESSED.load(Ordering::Relaxed) {
+            return CallNextHookEx(HHOOK::default(), code, wparam, lparam);
+        }
         let msg = wparam.0 as u32;
         if msg == WM_MOUSEMOVE {
             // Fast path: 1 atomic load when idle (~3ns, 0% CPU).
