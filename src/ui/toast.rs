@@ -4,6 +4,7 @@ use crate::ui::d2d::{
     stroke_specular_round_rect, D2dContext,
 };
 use std::rc::Rc;
+use std::time::Instant;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F;
@@ -15,12 +16,28 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, GetWindowLongPtrW, KillTimer, RegisterClassW,
     SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
     SystemParametersInfoW, CREATESTRUCTW, GWLP_USERDATA, HWND_TOPMOST, LWA_ALPHA, SPI_GETWORKAREA,
-    SWP_NOACTIVATE, SW_HIDE, SW_SHOWNOACTIVATE, WM_CREATE, WM_DESTROY, WM_PAINT, WM_TIMER,
-    WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE, WM_CREATE, WM_DESTROY,
+    WM_PAINT, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP,
 };
 
 const TIMER_HIDE: usize = 1;
+const TIMER_ANIM: usize = 2;
 const TOAST_CLASS: &str = "MultiCopyToastWindow";
+
+#[inline]
+fn ease_out_cubic(t: f32) -> f32 {
+    let inv = 1.0 - t.clamp(0.0, 1.0);
+    1.0 - inv * inv * inv
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ToastPhase {
+    Hidden,
+    Entering,
+    Holding,
+    Exiting,
+}
 
 pub struct ToastWindow {
     hwnd: HWND,
@@ -31,7 +48,11 @@ pub struct ToastWindow {
     accent_tag: Option<String>,
     width_dip: f32,
     height_dip: f32,
+    base_x_px: i32,
+    base_y_px: i32,
     dpi: f32,
+    phase: ToastPhase,
+    phase_start: Instant,
 }
 
 impl ToastWindow {
@@ -56,7 +77,11 @@ impl ToastWindow {
                 accent_tag: None,
                 width_dip: 260.0,
                 height_dip: 38.0,
+                base_x_px: 0,
+                base_y_px: 0,
                 dpi: 96.0,
+                phase: ToastPhase::Hidden,
+                phase_start: Instant::now(),
             });
 
             let hwnd = CreateWindowExW(
@@ -98,8 +123,8 @@ impl ToastWindow {
             .map(|t| self.d2d.measure_text_width(t, &self.d2d.fmt_badge) + 18.0)
             .unwrap_or(0.0);
         let msg_w = self.d2d.measure_text_width(&self.message, &self.d2d.fmt_small);
-        self.width_dip = (tag_w + msg_w + 34.0).clamp(160.0, 440.0);
-        self.height_dip = 36.0;
+        self.width_dip = (tag_w + msg_w + 36.0).clamp(160.0, 440.0);
+        self.height_dip = 38.0;
 
         unsafe {
             self.dpi = GetDpiForWindow(self.hwnd).max(96) as f32;
@@ -117,12 +142,16 @@ impl ToastWindow {
             let margin = (18.0 * scale).round() as i32;
             let x = work.right - w_px - margin;
             let y = work.bottom - h_px - margin;
+            self.base_x_px = x;
+            self.base_y_px = y;
 
+            let offset = (10.0 * scale).round() as i32;
+            let _ = SetLayeredWindowAttributes(self.hwnd, COLORREF(0), 20, LWA_ALPHA);
             let _ = SetWindowPos(
                 self.hwnd,
                 HWND_TOPMOST,
                 x,
-                y,
+                y + offset,
                 w_px,
                 h_px,
                 SWP_NOACTIVATE,
@@ -130,18 +159,89 @@ impl ToastWindow {
             self.ensure_rt(w_px as u32, h_px as u32);
             let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
             self.render();
+
+            self.phase = ToastPhase::Entering;
+            self.phase_start = Instant::now();
             let _ = KillTimer(self.hwnd, TIMER_HIDE);
-            let _ = SetTimer(self.hwnd, TIMER_HIDE, duration_ms, None);
+            let _ = SetTimer(self.hwnd, TIMER_HIDE, duration_ms.max(1200), None);
+            let _ = SetTimer(self.hwnd, TIMER_ANIM, 8, None);
         }
     }
 
     pub fn hide(&mut self) {
+        self.phase = ToastPhase::Hidden;
         self.rt = None;
         unsafe {
             let _ = KillTimer(self.hwnd, TIMER_HIDE);
+            let _ = KillTimer(self.hwnd, TIMER_ANIM);
             let _ = ShowWindow(self.hwnd, SW_HIDE);
         }
         crate::trim_working_set();
+    }
+
+    fn begin_exit(&mut self) {
+        if self.phase == ToastPhase::Hidden || self.phase == ToastPhase::Exiting {
+            return;
+        }
+        self.phase = ToastPhase::Exiting;
+        self.phase_start = Instant::now();
+        unsafe {
+            let _ = KillTimer(self.hwnd, TIMER_HIDE);
+            let _ = SetTimer(self.hwnd, TIMER_ANIM, 8, None);
+        }
+    }
+
+    fn tick_anim(&mut self) {
+        let elapsed_ms = self.phase_start.elapsed().as_secs_f32() * 1000.0;
+        let scale = self.dpi / 96.0;
+        match self.phase {
+            ToastPhase::Entering => {
+                let p = ease_out_cubic(elapsed_ms / 180.0);
+                let alpha = (20.0 + (248.0 - 20.0) * p).round().clamp(0.0, 255.0) as u8;
+                let offset = ((10.0 * (1.0 - p)) * scale).round() as i32;
+                unsafe {
+                    let _ = SetLayeredWindowAttributes(self.hwnd, COLORREF(0), alpha, LWA_ALPHA);
+                    let _ = SetWindowPos(
+                        self.hwnd,
+                        HWND_TOPMOST,
+                        self.base_x_px,
+                        self.base_y_px + offset,
+                        0,
+                        0,
+                        SWP_NOACTIVATE | SWP_NOSIZE | SWP_NOZORDER,
+                    );
+                }
+                if elapsed_ms >= 180.0 {
+                    self.phase = ToastPhase::Holding;
+                    unsafe {
+                        let _ = KillTimer(self.hwnd, TIMER_ANIM);
+                    }
+                }
+            }
+            ToastPhase::Exiting => {
+                let p = ease_out_cubic(elapsed_ms / 200.0);
+                let alpha = (248.0 * (1.0 - p)).round().clamp(0.0, 255.0) as u8;
+                let offset = ((8.0 * p) * scale).round() as i32;
+                unsafe {
+                    let _ = SetLayeredWindowAttributes(self.hwnd, COLORREF(0), alpha, LWA_ALPHA);
+                    let _ = SetWindowPos(
+                        self.hwnd,
+                        HWND_TOPMOST,
+                        self.base_x_px,
+                        self.base_y_px + offset,
+                        0,
+                        0,
+                        SWP_NOACTIVATE | SWP_NOSIZE | SWP_NOZORDER,
+                    );
+                }
+                if elapsed_ms >= 200.0 {
+                    self.hide();
+                }
+            }
+            ToastPhase::Holding | ToastPhase::Hidden => unsafe {
+                let _ = KillTimer(self.hwnd, TIMER_ANIM);
+            },
+        }
     }
 
     fn ensure_rt(&mut self, w_px: u32, h_px: u32) {
@@ -178,7 +278,7 @@ impl ToastWindow {
                 a: 0.0,
             }));
 
-            let outer = rrect(0.5, 0.5, w - 0.5, h - 0.5, 10.0);
+            let outer = rrect(0.5, 0.5, w - 0.5, h - 0.5, 11.0);
             fill_glass_surface(&base, outer, t.glass_top, t.glass_mid, t.glass_bot);
             stroke_specular_round_rect(
                 &base,
@@ -198,7 +298,7 @@ impl ToastWindow {
                     tag,
                     &self.d2d.fmt_badge,
                     rect(x, 8.0, x + tw, h - 8.0),
-                    t.accent,
+                    t.accent_fg,
                 );
                 x += tw + 9.0;
             }
@@ -242,7 +342,11 @@ unsafe extern "system" fn toast_wndproc(
                 return LRESULT(0);
             }
             WM_TIMER if wparam.0 == TIMER_HIDE => {
-                this.hide();
+                this.begin_exit();
+                return LRESULT(0);
+            }
+            WM_TIMER if wparam.0 == TIMER_ANIM => {
+                this.tick_anim();
                 return LRESULT(0);
             }
             WM_DESTROY => {

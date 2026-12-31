@@ -26,7 +26,7 @@ use crate::tray::{
     ID_TRAY_SNIP, ID_TRAY_STARTUP, WM_TRAYICON,
 };
 use crate::ui::d2d::D2dContext;
-use crate::ui::edge_drop::{EdgeDropShelf, WM_EDGE_ARM, WM_EDGE_DISARM};
+use crate::ui::edge_drop::{download_image_bytes_winhttp, EdgeDropShelf, WM_EDGE_ARM, WM_EDGE_DISARM};
 use crate::ui::palette::PaletteWindow;
 use crate::ui::snip_overlay::SnipOverlay;
 use crate::ui::toast::ToastWindow;
@@ -54,14 +54,15 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, GetForegroundWindow, GetMessageW,
-    GetWindowLongPtrW, PostMessageW, PostQuitMessage, RegisterClassW, SetWindowLongPtrW,
-    TranslateMessage, CREATESTRUCTW, GWLP_USERDATA, HWND_MESSAGE, MSG, WM_APP,
+    GetWindowLongPtrW, KillTimer, PostMessageW, PostQuitMessage, RegisterClassW, SetTimer,
+    SetWindowLongPtrW, TranslateMessage, CREATESTRUCTW, GWLP_USERDATA, HWND_MESSAGE, MSG, WM_APP,
     WM_CLIPBOARDUPDATE, WM_CREATE, WM_DESTROY, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_RBUTTONUP,
-    WM_SETTINGCHANGE, WNDCLASSW,
+    WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW,
 };
 
 const MSG_CLASS: &str = "MultiCopyMessageWindow";
 const WM_APP_EVENT: u32 = WM_APP + 1;
+const TIMER_CLIP_RETRY: usize = 91;
 const OCR_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
 
 const HK_PALETTE: i32 = 1; // Alt+V
@@ -82,6 +83,7 @@ struct AppCore {
     queue_capture_until: Option<Instant>,
     ocr_tx: Option<Sender<OcrJob>>,
     event_tx: Sender<AppEvent>,
+    clip_retries: u8,
 }
 
 // Helper that cleanly sends or spawns a self-terminating WinRT OCR worker thread.
@@ -312,6 +314,7 @@ fn run_app() -> Result<(), String> {
         queue_capture_until: None,
         ocr_tx: None,
         event_tx: event_tx.clone(),
+        clip_retries: 0,
     }));
 
     let tray = TrayIcon::new(msg_hwnd);
@@ -371,6 +374,9 @@ fn run_app() -> Result<(), String> {
         );
     }
 
+    // Seed whatever is already on the clipboard so Alt+V is immediately useful on launch.
+    handle_clipboard_update(&mut bundle, true);
+
     // Boot silently to the system tray with zero D2D/WinRT memory allocated.
     trim_working_set();
 
@@ -421,8 +427,8 @@ fn create_message_window() -> Result<HWND, String> {
     }
 }
 
-fn handle_clipboard_update(bundle: &mut UiBundle) {
-    if should_ignore_recent_self_write() {
+fn handle_clipboard_update(bundle: &mut UiBundle, is_retry_or_seed: bool) {
+    if !is_retry_or_seed && should_ignore_recent_self_write() {
         return;
     }
 
@@ -448,8 +454,31 @@ fn handle_clipboard_update(bundle: &mut UiBundle) {
         return;
     }
 
-    let Ok(Some(new_clip)) = read_current_clipboard(msg_hwnd) else {
-        return;
+    let new_clip = match read_current_clipboard(msg_hwnd) {
+        Ok(Some(c)) => {
+            bundle.core.borrow_mut().clip_retries = 0;
+            unsafe {
+                let _ = KillTimer(msg_hwnd, TIMER_CLIP_RETRY);
+            }
+            c
+        }
+        Ok(None) => {
+            bundle.core.borrow_mut().clip_retries = 0;
+            return;
+        }
+        Err(_) => {
+            // Clipboard temporarily locked by source app — schedule up to 3 gentle retries.
+            let mut c = bundle.core.borrow_mut();
+            if c.clip_retries < 3 {
+                c.clip_retries += 1;
+                unsafe {
+                    let _ = SetTimer(msg_hwnd, TIMER_CLIP_RETRY, 120, None);
+                }
+            } else {
+                c.clip_retries = 0;
+            }
+            return;
+        }
     };
 
     let image_png_for_ocr = if auto_ocr {
@@ -650,6 +679,55 @@ fn handle_event(bundle: &mut UiBundle, event: AppEvent) {
                     bundle.show_toast(Some(tag), &msg, 1500);
                 }
             }
+        }
+        AppEvent::EdgeDropImageUrl { url, queue } => {
+            let bg_tx = bundle.event_tx.clone();
+            let notify_hwnd = bundle.core.borrow().msg_hwnd.0 as isize;
+            let _ = std::thread::Builder::new()
+                .name("multicopy-imgfetch".to_string())
+                .spawn(move || {
+                    let event = match download_image_bytes_winhttp(&url)
+                        .and_then(|bytes| crate::capture::make_lossless_image_clip(&bytes))
+                    {
+                        Ok((full_png, thumb_png, w, h)) => AppEvent::EdgeDropCompleted {
+                            clip: NewClip {
+                                payload: NewClipPayload::Image {
+                                    png_bytes: full_png,
+                                    thumb_png_bytes: thumb_png,
+                                    width: w,
+                                    height: h,
+                                },
+                                source_app: Some("Web Drop".to_string()),
+                                source_title: Some(format!("{w}×{h}")),
+                                pinned: false,
+                                ocr_text: None,
+                            },
+                            queue,
+                        },
+                        Err(_) => AppEvent::EdgeDropCompleted {
+                            clip: NewClip {
+                                payload: NewClipPayload::Text {
+                                    text: url,
+                                    html: None,
+                                },
+                                source_app: Some("Web Drop".to_string()),
+                                source_title: None,
+                                pinned: false,
+                                ocr_text: None,
+                            },
+                            queue,
+                        },
+                    };
+                    let _ = bg_tx.send(event);
+                    unsafe {
+                        let _ = PostMessageW(
+                            HWND(notify_hwnd as *mut _),
+                            WM_APP_EVENT,
+                            WPARAM(0),
+                            LPARAM(0),
+                        );
+                    }
+                });
         }
         AppEvent::ToggleEdgeDrop => {
             let (enabled, paused) = {
@@ -1016,7 +1094,14 @@ unsafe extern "system" fn msg_wndproc(
         let bundle = &mut *ptr;
         match msg {
             WM_CLIPBOARDUPDATE => {
-                handle_clipboard_update(bundle);
+                handle_clipboard_update(bundle, false);
+                return LRESULT(0);
+            }
+            WM_TIMER if wparam.0 == TIMER_CLIP_RETRY => {
+                unsafe {
+                    let _ = KillTimer(hwnd, TIMER_CLIP_RETRY);
+                }
+                handle_clipboard_update(bundle, true);
                 return LRESULT(0);
             }
             WM_HOTKEY => {

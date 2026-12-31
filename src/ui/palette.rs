@@ -8,8 +8,9 @@ use crate::ui::d2d::{
 };
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::time::Instant;
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D_RECT_F, D2D_SIZE_U};
 use windows::Win32::Graphics::Direct2D::{
     ID2D1HwndRenderTarget, ID2D1RenderTarget, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
@@ -27,27 +28,34 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, GetCursorPos, GetWindowLongPtrW, KillTimer, LoadCursorW,
-    RegisterClassW, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    CREATESTRUCTW, GWLP_USERDATA, HWND_TOPMOST, IDC_ARROW, SWP_NOMOVE, SWP_NOZORDER, SWP_SHOWWINDOW,
-    SW_HIDE, WA_INACTIVE, WM_ACTIVATE, WM_CHAR, WM_CREATE, WM_DESTROY, WM_DPICHANGED, WM_KEYDOWN,
-    WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_TIMER, WNDCLASSW, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_POPUP,
+    RegisterClassW, SetForegroundWindow, SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW,
+    SetWindowPos, ShowWindow, CREATESTRUCTW, GWLP_USERDATA, HWND_TOPMOST, IDC_ARROW, LWA_ALPHA,
+    SWP_NOMOVE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, WA_INACTIVE, WM_ACTIVATE, WM_CHAR,
+    WM_CREATE, WM_DESTROY, WM_DPICHANGED, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_PAINT, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 const PALETTE_CLASS: &str = "MultiCopyPaletteWindow";
 const TIMER_ANIM: usize = 42;
 
-const WIN_W: f32 = 344.0;
-const MIN_H: f32 = 136.0;
-const MAX_H: f32 = 412.0;
-const HEADER_H: f32 = 40.0;
-const QUEUE_BAR_H: f32 = 36.0;
-const LIST_PAD_X: f32 = 6.0;
-const LIST_PAD_Y: f32 = 6.0;
-const ROW_GAP: f32 = 3.0;
-const ROW_H_TEXT: f32 = 46.0;
-const ROW_H_IMAGE: f32 = 82.0;
-const ROW_H_FILE: f32 = 44.0;
+// Comfortable helper dimensions: roomy enough to read & scan effortlessly without swallowing the screen.
+const WIN_W: f32 = 440.0;
+const MIN_H: f32 = 240.0;
+const MAX_H: f32 = 500.0;
+const HEADER_H: f32 = 48.0;
+const QUEUE_BAR_H: f32 = 42.0;
+const LIST_PAD_X: f32 = 10.0;
+const LIST_PAD_Y: f32 = 8.0;
+const ROW_GAP: f32 = 5.0;
+const ROW_H_TEXT: f32 = 60.0;
+const ROW_H_IMAGE: f32 = 100.0;
+const ROW_H_FILE: f32 = 52.0;
+
+#[inline]
+fn ease_out_cubic(t: f32) -> f32 {
+    let inv = 1.0 - t.clamp(0.0, 1.0);
+    1.0 - inv * inv * inv
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum HoverAction {
@@ -62,6 +70,13 @@ enum HoverAction {
     ClearQueueBtn,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum FadeState {
+    Idle,
+    Opening,
+    Closing { duration_ms: f32 },
+}
+
 pub struct PaletteWindow {
     hwnd: HWND,
     d2d: Rc<D2dContext>,
@@ -71,6 +86,8 @@ pub struct PaletteWindow {
     theme: Theme,
     dpi: f32,
     height_dip: f32,
+    base_x_px: i32,
+    base_y_px: i32,
     visible: bool,
     pub tab: Tab,
     pub search: String,
@@ -82,6 +99,10 @@ pub struct PaletteWindow {
     target_scroll_y: f32,
     visual_sel_y: f32,
     visual_sel_h: f32,
+    hover_alpha: f32,
+    fade_state: FadeState,
+    fade_start: Instant,
+    last_tick: Instant,
     anim_running: bool,
     paused: bool,
     on_event: Box<dyn FnMut(AppEvent)>,
@@ -112,6 +133,7 @@ impl PaletteWindow {
             };
             let _ = RegisterClassW(&wc);
 
+            let now = Instant::now();
             let mut win = Box::new(Self {
                 hwnd: HWND::default(),
                 d2d,
@@ -120,7 +142,9 @@ impl PaletteWindow {
                 thumbs_dir,
                 theme,
                 dpi: 96.0,
-                height_dip: 280.0,
+                height_dip: 360.0,
+                base_x_px: 0,
+                base_y_px: 0,
                 visible: false,
                 tab: Tab::All,
                 search: String::new(),
@@ -132,6 +156,10 @@ impl PaletteWindow {
                 target_scroll_y: 0.0,
                 visual_sel_y: 0.0,
                 visual_sel_h: ROW_H_TEXT,
+                hover_alpha: 1.0,
+                fade_state: FadeState::Idle,
+                fade_start: now,
+                last_tick: now,
                 anim_running: false,
                 paused: false,
                 on_event,
@@ -139,14 +167,14 @@ impl PaletteWindow {
             });
 
             let hwnd = CreateWindowExW(
-                WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+                WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED,
                 PCWSTR(class_w.as_ptr()),
                 PCWSTR::null(),
                 WS_POPUP,
                 0,
                 0,
                 WIN_W as i32,
-                280,
+                360,
                 None,
                 None,
                 hinst,
@@ -155,6 +183,7 @@ impl PaletteWindow {
             .map_err(|e| format!("CreateWindowExW palette: {e}"))?;
 
             win.hwnd = hwnd;
+            let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
             apply_acrylic_glass(hwnd, theme.is_dark);
             win.dpi = GetDpiForWindow(hwnd).max(96) as f32;
             Ok(win)
@@ -166,7 +195,7 @@ impl PaletteWindow {
     }
 
     pub fn is_visible(&self) -> bool {
-        self.visible
+        self.visible && !matches!(self.fade_state, FadeState::Closing { .. })
     }
 
     pub fn set_paused(&mut self, paused: bool) {
@@ -214,7 +243,7 @@ impl PaletteWindow {
 
     fn ideal_height(&self) -> f32 {
         let body = if self.items.is_empty() {
-            88.0
+            160.0
         } else {
             self.content_height() + LIST_PAD_Y * 2.0
         };
@@ -309,10 +338,10 @@ impl PaletteWindow {
             let scale = self.dpi / 96.0;
             let w_px = (WIN_W * scale).round() as i32;
             let h_px = (self.height_dip * scale).round() as i32;
-            let pad_px = (12.0 * scale).round() as i32;
+            let pad_px = (14.0 * scale).round() as i32;
 
-            // Open compact popover right near cursor, clamped neatly inside active monitor work area.
-            let mut x = pt.x - (WIN_W * 0.35 * scale).round() as i32;
+            // Open near cursor, gently clamped to active monitor work area.
+            let mut x = pt.x - (WIN_W * 0.42 * scale).round() as i32;
             let mut y = pt.y + (12.0 * scale).round() as i32;
             if y + h_px > work.bottom - pad_px {
                 y = pt.y - h_px - (12.0 * scale).round() as i32;
@@ -320,11 +349,16 @@ impl PaletteWindow {
             x = x.clamp(work.left + pad_px, (work.right - w_px - pad_px).max(work.left + pad_px));
             y = y.clamp(work.top + pad_px, (work.bottom - h_px - pad_px).max(work.top + pad_px));
 
+            self.base_x_px = x;
+            self.base_y_px = y;
+
+            let start_offset = (10.0 * scale).round() as i32;
+            let _ = SetLayeredWindowAttributes(self.hwnd, COLORREF(0), 28, LWA_ALPHA);
             let _ = SetWindowPos(
                 self.hwnd,
                 HWND_TOPMOST,
                 x,
-                y,
+                y + start_offset,
                 w_px,
                 h_px,
                 SWP_SHOWWINDOW,
@@ -334,14 +368,35 @@ impl PaletteWindow {
         }
         self.visible = true;
         self.hover = None;
+        self.hover_alpha = 1.0;
+        self.fade_state = FadeState::Opening;
+        self.fade_start = Instant::now();
+        self.last_tick = Instant::now();
+        self.start_anim();
         self.render();
     }
 
     pub fn hide(&mut self) {
-        if !self.visible {
+        self.hide_with_duration(135.0);
+    }
+
+    pub fn hide_quick(&mut self) {
+        self.hide_with_duration(80.0);
+    }
+
+    fn hide_with_duration(&mut self, duration_ms: f32) {
+        if !self.visible || matches!(self.fade_state, FadeState::Closing { .. }) {
             return;
         }
+        self.fade_state = FadeState::Closing { duration_ms };
+        self.fade_start = Instant::now();
+        self.last_tick = Instant::now();
+        self.start_anim();
+    }
+
+    fn finish_hide(&mut self) {
         self.visible = false;
+        self.fade_state = FadeState::Idle;
         self.stop_anim();
         self.rt = None;
         self.thumbs.clear();
@@ -388,6 +443,7 @@ impl PaletteWindow {
     fn start_anim(&mut self) {
         if !self.anim_running {
             self.anim_running = true;
+            self.last_tick = Instant::now();
             unsafe {
                 let _ = SetTimer(self.hwnd, TIMER_ANIM, 8, None);
             }
@@ -404,61 +460,135 @@ impl PaletteWindow {
     }
 
     fn tick_anim(&mut self) {
+        let now = Instant::now();
+        let dt = now.duration_since(self.last_tick).as_secs_f32().clamp(0.001, 0.05);
+        self.last_tick = now;
+
         let mut active = false;
+        let mut need_redraw = false;
+
+        // Window open / close calm glide
+        let scale = self.dpi / 96.0;
+        match self.fade_state {
+            FadeState::Idle => {}
+            FadeState::Opening => {
+                let elapsed_ms = self.fade_start.elapsed().as_secs_f32() * 1000.0;
+                let p = ease_out_cubic(elapsed_ms / 185.0);
+                let alpha = (28.0 + (255.0 - 28.0) * p).round().clamp(0.0, 255.0) as u8;
+                let offset = ((10.0 * (1.0 - p)) * scale).round() as i32;
+                unsafe {
+                    let _ = SetLayeredWindowAttributes(self.hwnd, COLORREF(0), alpha, LWA_ALPHA);
+                    let _ = SetWindowPos(
+                        self.hwnd,
+                        HWND_TOPMOST,
+                        self.base_x_px,
+                        self.base_y_px + offset,
+                        0,
+                        0,
+                        windows::Win32::UI::WindowsAndMessaging::SWP_NOSIZE | SWP_NOZORDER,
+                    );
+                }
+                if elapsed_ms >= 185.0 {
+                    self.fade_state = FadeState::Idle;
+                } else {
+                    active = true;
+                }
+            }
+            FadeState::Closing { duration_ms } => {
+                let elapsed_ms = self.fade_start.elapsed().as_secs_f32() * 1000.0;
+                let p = ease_out_cubic(elapsed_ms / duration_ms);
+                let alpha = (255.0 * (1.0 - p)).round().clamp(0.0, 255.0) as u8;
+                let offset = ((6.0 * p) * scale).round() as i32;
+                unsafe {
+                    let _ = SetLayeredWindowAttributes(self.hwnd, COLORREF(0), alpha, LWA_ALPHA);
+                    let _ = SetWindowPos(
+                        self.hwnd,
+                        HWND_TOPMOST,
+                        self.base_x_px,
+                        self.base_y_px + offset,
+                        0,
+                        0,
+                        windows::Win32::UI::WindowsAndMessaging::SWP_NOSIZE | SWP_NOZORDER,
+                    );
+                }
+                if elapsed_ms >= duration_ms {
+                    self.finish_hide();
+                    return;
+                } else {
+                    active = true;
+                }
+            }
+        }
+
+        // Frame-rate-independent critically-damped smooth scroll & selection glide (human-paced ~200ms)
+        let scroll_k = 1.0 - (-11.5 * dt).exp();
+        let sel_k = 1.0 - (-14.5 * dt).exp();
+        let hover_k = 1.0 - (-16.0 * dt).exp();
 
         let d_scroll = self.target_scroll_y - self.scroll_y;
-        if d_scroll.abs() < 0.3 {
+        if d_scroll.abs() < 0.25 {
             self.scroll_y = self.target_scroll_y;
         } else {
-            self.scroll_y += d_scroll * 0.28;
+            self.scroll_y += d_scroll * scroll_k;
             active = true;
+            need_redraw = true;
         }
 
         let (ty, th) = self.row_offset(self.selected_idx);
         let dy = ty - self.visual_sel_y;
-        if dy.abs() < 0.3 {
+        if dy.abs() < 0.25 {
             self.visual_sel_y = ty;
         } else {
-            self.visual_sel_y += dy * 0.36;
+            self.visual_sel_y += dy * sel_k;
             active = true;
+            need_redraw = true;
         }
         let dh = th - self.visual_sel_h;
-        if dh.abs() < 0.3 {
+        if dh.abs() < 0.25 {
             self.visual_sel_h = th;
         } else {
-            self.visual_sel_h += dh * 0.36;
+            self.visual_sel_h += dh * sel_k;
             active = true;
+            need_redraw = true;
         }
 
+        if self.hover_alpha < 0.99 {
+            self.hover_alpha = (self.hover_alpha + (1.0 - self.hover_alpha) * hover_k).min(1.0);
+            active = true;
+            need_redraw = true;
+        }
+
+        if need_redraw {
+            self.render();
+        }
         if !active {
             self.stop_anim();
         }
-        self.render();
     }
 
     fn header_btn_rects() -> (D2D_RECT_F, D2D_RECT_F, D2D_RECT_F) {
-        let top = (HEADER_H - 24.0) * 0.5;
-        let bot = top + 24.0;
-        let snip = rect(WIN_W - 32.0, top, WIN_W - 8.0, bot);
-        let img = rect(snip.left - 27.0, top, snip.left - 3.0, bot);
-        let pin = rect(img.left - 27.0, top, img.left - 3.0, bot);
+        let top = (HEADER_H - 28.0) * 0.5;
+        let bot = top + 28.0;
+        let snip = rect(WIN_W - 38.0, top, WIN_W - 10.0, bot);
+        let img = rect(snip.left - 32.0, top, snip.left - 4.0, bot);
+        let pin = rect(img.left - 32.0, top, img.left - 4.0, bot);
         (pin, img, snip)
     }
 
     fn row_action_rects(ry: f32, rh: f32) -> (D2D_RECT_F, D2D_RECT_F, D2D_RECT_F) {
-        let right = WIN_W - LIST_PAD_X - 6.0;
-        let top = ry + (rh - 22.0) * 0.5;
-        let bot = top + 22.0;
-        let del = rect(right - 22.0, top, right, bot);
-        let pin = rect(del.left - 24.0, top, del.left - 2.0, bot);
-        let q = rect(pin.left - 24.0, top, pin.left - 2.0, bot);
+        let right = WIN_W - LIST_PAD_X - 8.0;
+        let top = ry + (rh - 24.0) * 0.5;
+        let bot = top + 24.0;
+        let del = rect(right - 24.0, top, right, bot);
+        let pin = rect(del.left - 26.0, top, del.left - 2.0, bot);
+        let q = rect(pin.left - 26.0, top, pin.left - 2.0, bot);
         (q, pin, del)
     }
 
     fn footer_btn_rects(&self) -> (D2D_RECT_F, D2D_RECT_F) {
         let lb = self.list_bottom();
-        let clear = rect(WIN_W - 34.0, lb + 6.0, WIN_W - 10.0, self.height_dip - 6.0);
-        let paste = rect(clear.left - 74.0, lb + 6.0, clear.left - 4.0, self.height_dip - 6.0);
+        let clear = rect(WIN_W - 38.0, lb + 7.0, WIN_W - 12.0, self.height_dip - 7.0);
+        let paste = rect(clear.left - 84.0, lb + 7.0, clear.left - 6.0, self.height_dip - 7.0);
         (paste, clear)
     }
 
@@ -524,7 +654,7 @@ impl PaletteWindow {
         unsafe {
             rt.BeginDraw();
             rt.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-            // Clear to 100% transparent so Windows 11 DWM Acrylic blur shows through directly.
+            // Clear to 100% transparent so Windows 11 DWM Acrylic blur shines through cleanly.
             rt.Clear(Some(&D2D1_COLOR_F {
                 r: 0.0,
                 g: 0.0,
@@ -533,7 +663,7 @@ impl PaletteWindow {
             }));
 
             // 3-stop translucent Liquid Glass optical sheen + crystal top-specular rim
-            let outer = rrect(0.5, 0.5, w - 0.5, h - 0.5, 11.0);
+            let outer = rrect(0.5, 0.5, w - 0.5, h - 0.5, 13.0);
             fill_glass_surface(&base, outer, t.glass_top, t.glass_mid, t.glass_bot);
             stroke_specular_round_rect(
                 &base,
@@ -543,18 +673,18 @@ impl PaletteWindow {
                 1.0,
             );
 
-            // ---- Minimal Header: Search + 3 Icon-Only Buttons ----
-            icon_search(&base, stroke, 19.0, HEADER_H * 0.5, t.text_muted);
+            // ---- Roomy Minimal Header: Search + 3 Icon Buttons ----
+            icon_search(&base, stroke, 24.0, HEADER_H * 0.5, t.text_muted);
 
             let (pin_r, img_r, snip_r) = Self::header_btn_rects();
-            let input_l = 34.0;
-            let input_r = pin_r.left - 8.0;
+            let input_l = 42.0;
+            let input_r = pin_r.left - 10.0;
             if self.search.is_empty() {
                 let ph = match (self.paused, self.tab) {
-                    (true, _) => "Paused",
-                    (_, Tab::Saved) => "Saved...",
-                    (_, Tab::Images) => "Images...",
-                    (_, Tab::Queue) => "Queue...",
+                    (true, _) => "Capture paused",
+                    (_, Tab::Saved) => "Search saved...",
+                    (_, Tab::Images) => "Search images...",
+                    (_, Tab::Queue) => "Search queue...",
                     _ => "Search...",
                 };
                 draw_text(
@@ -574,14 +704,13 @@ impl PaletteWindow {
                 );
                 let tw = self.d2d.measure_text_width(&self.search, &self.d2d.fmt_title);
                 let cx = (input_l + tw + 1.5).min(input_r);
-                draw_line(&base, cx, 12.0, cx, HEADER_H - 12.0, t.accent_fg, 1.5);
+                draw_line(&base, cx, 14.0, cx, HEADER_H - 14.0, t.accent_fg, 1.6);
             }
 
-            // Saved filter icon button
             let pin_active = self.tab == Tab::Saved;
             let pin_hov = self.hover == Some(HoverAction::FilterSaved);
             if pin_active || pin_hov {
-                let rr = rrect(pin_r.left, pin_r.top, pin_r.right, pin_r.bottom, 6.0);
+                let rr = rrect(pin_r.left, pin_r.top, pin_r.right, pin_r.bottom, 7.0);
                 fill_round_rect(
                     &base,
                     rr,
@@ -592,7 +721,7 @@ impl PaletteWindow {
                     },
                 );
                 if pin_active {
-                    stroke_specular_round_rect(&base, rr, t.specular_ctrl_top, t.specular_ctrl_bot, 0.7);
+                    stroke_specular_round_rect(&base, rr, t.specular_ctrl_top, t.specular_ctrl_bot, 0.75);
                 }
             }
             icon_pin(
@@ -604,18 +733,17 @@ impl PaletteWindow {
                 pin_active,
             );
 
-            // Images filter icon button
             let img_active = self.tab == Tab::Images;
             let img_hov = self.hover == Some(HoverAction::FilterImages);
             if img_active || img_hov {
-                let rr = rrect(img_r.left, img_r.top, img_r.right, img_r.bottom, 6.0);
+                let rr = rrect(img_r.left, img_r.top, img_r.right, img_r.bottom, 7.0);
                 fill_round_rect(
                     &base,
                     rr,
                     if img_active { t.accent_soft } else { t.row_hover },
                 );
                 if img_active {
-                    stroke_specular_round_rect(&base, rr, t.specular_ctrl_top, t.specular_ctrl_bot, 0.7);
+                    stroke_specular_round_rect(&base, rr, t.specular_ctrl_top, t.specular_ctrl_bot, 0.75);
                 }
             }
             icon_image(
@@ -625,12 +753,11 @@ impl PaletteWindow {
                 if img_active { t.accent_fg } else if img_hov { t.text_primary } else { t.text_muted },
             );
 
-            // Screen snip button
             let snip_hov = self.hover == Some(HoverAction::SnipBtn);
             if snip_hov {
-                let rr = rrect(snip_r.left, snip_r.top, snip_r.right, snip_r.bottom, 6.0);
+                let rr = rrect(snip_r.left, snip_r.top, snip_r.right, snip_r.bottom, 7.0);
                 fill_round_rect(&base, rr, t.accent_soft);
-                stroke_specular_round_rect(&base, rr, t.specular_ctrl_top, t.specular_ctrl_bot, 0.7);
+                stroke_specular_round_rect(&base, rr, t.specular_ctrl_top, t.specular_ctrl_bot, 0.75);
             }
             icon_snip(
                 &base,
@@ -640,10 +767,9 @@ impl PaletteWindow {
                 if snip_hov { t.accent_fg } else { t.text_muted },
             );
 
-            // Single whisper-thin divider below header
-            draw_line(&base, 10.0, HEADER_H, w - 10.0, HEADER_H, t.divider_subtle, 1.0);
+            draw_line(&base, 12.0, HEADER_H, w - 12.0, HEADER_H, t.divider_subtle, 1.0);
 
-            // ---- Pure Minimal Clip List ----
+            // ---- Roomy Minimal Clip List ----
             rt.PushAxisAlignedClip(
                 &rect(0.0, HEADER_H, w, lb),
                 D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
@@ -652,13 +778,12 @@ impl PaletteWindow {
             if self.items.is_empty() {
                 draw_text(
                     &base,
-                    "Empty",
+                    "Copy something or drag it to the right edge",
                     &self.d2d.fmt_small_center,
-                    rect(0.0, HEADER_H, w, lb),
+                    rect(20.0, HEADER_H, w - 20.0, lb),
                     t.text_muted,
                 );
             } else {
-                // Smoothly gliding glass pill behind selected row
                 let sel_y = HEADER_H + LIST_PAD_Y + self.visual_sel_y - self.scroll_y;
                 if sel_y + self.visual_sel_h >= HEADER_H && sel_y <= lb {
                     let sel_rr = rrect(
@@ -666,7 +791,7 @@ impl PaletteWindow {
                         sel_y,
                         w - LIST_PAD_X,
                         sel_y + self.visual_sel_h,
-                        8.0,
+                        9.0,
                     );
                     fill_round_rect(&base, sel_rr, t.row_selected);
                     stroke_specular_round_rect(
@@ -681,11 +806,11 @@ impl PaletteWindow {
                 let mut ry = HEADER_H + LIST_PAD_Y - self.scroll_y;
                 for (i, item) in self.items.iter().enumerate() {
                     let rh = Self::row_height(item);
-                    if ry + rh < HEADER_H - 4.0 {
+                    if ry + rh < HEADER_H - 6.0 {
                         ry += rh + ROW_GAP;
                         continue;
                     }
-                    if ry > lb + 4.0 {
+                    if ry > lb + 6.0 {
                         break;
                     }
 
@@ -703,36 +828,41 @@ impl PaletteWindow {
                     if is_hov && !is_sel {
                         fill_round_rect(
                             &base,
-                            rrect(LIST_PAD_X, ry, w - LIST_PAD_X, ry + rh, 8.0),
+                            rrect(LIST_PAD_X, ry, w - LIST_PAD_X, ry + rh, 9.0),
                             t.row_hover,
                         );
                     }
 
-                    let right_pad = if is_sel || is_hov { 80.0 } else { 14.0 };
-                    let mut content_l = LIST_PAD_X + 10.0;
+                    let right_pad = if is_sel || is_hov { 94.0 } else { 18.0 };
+                    let mut content_l = LIST_PAD_X + 14.0;
 
-                    // Only show a left pill when semantically meaningful (queued / hex swatch / saved dot).
                     if let Some(qpos) = item.queue_pos {
-                        let q_rr = rrect(content_l, ry + (rh - 18.0) * 0.5, content_l + 18.0, ry + (rh + 18.0) * 0.5, 5.0);
+                        let q_rr = rrect(
+                            content_l,
+                            ry + (rh - 20.0) * 0.5,
+                            content_l + 20.0,
+                            ry + (rh + 20.0) * 0.5,
+                            5.5,
+                        );
                         fill_round_rect(&base, q_rr, t.accent);
                         draw_text(&base, &qpos.to_string(), &self.d2d.fmt_badge, q_rr.rect, t.accent_text);
-                        content_l += 26.0;
+                        content_l += 28.0;
                     } else if item.pinned && item.parse_hex_color().is_none() && item.kind != ClipKind::Image {
-                        fill_circle(&base, content_l + 4.0, ry + rh * 0.5, 2.8, t.pin_color);
-                        content_l += 14.0;
+                        fill_circle(&base, content_l + 4.0, ry + rh * 0.5, 3.0, t.pin_color);
+                        content_l += 16.0;
                     }
 
                     if let Some((r, g, b, a)) = item.parse_hex_color() {
                         let sw_rr = rrect(
                             content_l,
-                            ry + (rh - 22.0) * 0.5,
-                            content_l + 22.0,
-                            ry + (rh + 22.0) * 0.5,
-                            6.0,
+                            ry + (rh - 26.0) * 0.5,
+                            content_l + 26.0,
+                            ry + (rh + 26.0) * 0.5,
+                            6.5,
                         );
                         fill_round_rect(&base, sw_rr, rgba(r, g, b, a as f32 / 255.0));
-                        stroke_round_rect(&base, sw_rr, t.border_strong, 0.9);
-                        content_l += 30.0;
+                        stroke_round_rect(&base, sw_rr, t.border_strong, 1.0);
+                        content_l += 36.0;
                         let hex = item.text_content.as_deref().unwrap_or("").trim().to_uppercase();
                         draw_text(
                             &base,
@@ -742,11 +872,11 @@ impl PaletteWindow {
                             t.text_primary,
                         );
                     } else if item.kind == ClipKind::Image {
-                        let tw = 104.0;
-                        let th = rh - 14.0;
+                        let tw = 138.0;
+                        let th = rh - 20.0;
                         let tx = content_l;
-                        let ty = ry + 7.0;
-                        let thumb_rr = rrect(tx, ty, tx + tw, ty + th, 6.0);
+                        let ty = ry + 10.0;
+                        let thumb_rr = rrect(tx, ty, tx + tw, ty + th, 7.0);
                         if let Some(rel) = &item.thumb_rel_path {
                             if let Some(bm) = self.thumbs.get_or_load(&rt, &self.thumbs_dir, rel) {
                                 draw_bitmap_rounded(
@@ -754,64 +884,64 @@ impl PaletteWindow {
                                     &base,
                                     &bm,
                                     thumb_rr.rect,
-                                    6.0,
+                                    7.0,
                                     D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
                                 );
                             }
                         } else {
                             fill_round_rect(&base, thumb_rr, t.badge_bg);
                         }
-                        stroke_round_rect(&base, thumb_rr, t.border_hairline, 0.8);
+                        stroke_round_rect(&base, thumb_rr, t.border_hairline, 0.85);
 
-                        let info_l = tx + tw + 10.0;
+                        let info_l = tx + tw + 12.0;
                         let ocr_txt = item
                             .ocr_text
                             .as_deref()
                             .map(|s| s.trim())
                             .filter(|s| !s.is_empty())
-                            .map(|s| compact_whitespace(s, 64))
+                            .map(|s| compact_whitespace(s, 92))
                             .unwrap_or_else(|| match (item.image_width, item.image_height) {
-                                (Some(iw), Some(ih)) => format!("{iw}×{ih}"),
+                                (Some(iw), Some(ih)) => format!("{iw} × {ih}"),
                                 _ => "Image".to_string(),
                             });
                         draw_text(
                             &base,
                             &ocr_txt,
                             &self.d2d.fmt_body,
-                            rect(info_l, ry + 12.0, w - right_pad, ry + rh - 10.0),
+                            rect(info_l, ry + 16.0, w - right_pad, ry + rh - 14.0),
                             if is_sel { t.text_primary } else { t.text_secondary },
                         );
                         if item.pinned && item.queue_pos.is_none() {
-                            fill_circle(&base, tx + 8.0, ty + 8.0, 3.0, t.pin_color);
+                            fill_circle(&base, tx + 9.0, ty + 9.0, 3.2, t.pin_color);
                         }
                     } else if item.kind == ClipKind::Files {
-                        icon_folder(&base, stroke, content_l + 7.0, ry + rh * 0.5, t.accent_fg);
+                        icon_folder(&base, stroke, content_l + 8.0, ry + rh * 0.5, t.accent_fg);
                         let lbl = item.display_preview();
                         draw_text(
                             &base,
                             &lbl,
                             &self.d2d.fmt_row_title,
-                            rect(content_l + 20.0, ry, w - right_pad, ry + rh),
+                            rect(content_l + 24.0, ry, w - right_pad, ry + rh),
                             if is_sel { t.text_primary } else { t.text_secondary },
                         );
                     } else {
                         let raw = item.text_content.as_deref().unwrap_or("");
-                        let text = compact_whitespace(raw, 110);
+                        let text = compact_whitespace(raw, 160);
                         let is_code = item.is_code_like();
                         if is_code {
                             draw_text(
                                 &base,
                                 &text,
                                 &self.d2d.fmt_mono,
-                                rect(content_l, ry + 7.0, w - right_pad, ry + rh - 6.0),
+                                rect(content_l, ry + 11.0, w - right_pad, ry + rh - 10.0),
                                 if is_sel { t.text_primary } else { t.text_secondary },
                             );
                         } else {
-                            let is_short = text.chars().count() <= 40;
+                            let is_short = text.chars().count() <= 46;
                             let (fmt, top_off, bot_off) = if is_short {
                                 (&self.d2d.fmt_row_title, 0.0, 0.0)
                             } else {
-                                (&self.d2d.fmt_body, 7.0, 6.0)
+                                (&self.d2d.fmt_body, 11.0, 10.0)
                             };
                             draw_text(
                                 &base,
@@ -823,43 +953,47 @@ impl PaletteWindow {
                         }
                     }
 
-                    // Quiet hover/selected icon-only action pills (hidden at rest).
+                    // Quiet hover/selected icon-only action pills with smooth fade-in.
                     if is_sel || is_hov {
+                        let a_mul = if is_sel { self.hover_alpha } else { 1.0 };
                         let (q_r, p_r, d_r) = Self::row_action_rects(ry, rh);
                         let q_hov = self.hover == Some(HoverAction::QueueBtn(i));
                         let p_hov = self.hover == Some(HoverAction::PinBtn(i));
                         let d_hov = self.hover == Some(HoverAction::DeleteBtn(i));
 
                         if q_hov {
-                            fill_round_rect(&base, rrect(q_r.left, q_r.top, q_r.right, q_r.bottom, 5.0), t.accent_soft);
+                            fill_round_rect(&base, rrect(q_r.left, q_r.top, q_r.right, q_r.bottom, 6.0), t.accent_soft);
                         }
                         if item.queue_pos.is_some() {
-                            icon_check(&base, stroke, (q_r.left + q_r.right) * 0.5, (q_r.top + q_r.bottom) * 0.5, t.accent_fg);
+                            icon_check(&base, stroke, (q_r.left + q_r.right) * 0.5, (q_r.top + q_r.bottom) * 0.5, with_alpha(t.accent_fg, t.accent_fg.a * a_mul));
                         } else {
-                            icon_plus(&base, stroke, (q_r.left + q_r.right) * 0.5, (q_r.top + q_r.bottom) * 0.5, if q_hov { t.accent_fg } else { t.text_muted });
+                            let c = if q_hov { t.accent_fg } else { t.text_muted };
+                            icon_plus(&base, stroke, (q_r.left + q_r.right) * 0.5, (q_r.top + q_r.bottom) * 0.5, with_alpha(c, c.a * a_mul));
                         }
 
                         if p_hov {
-                            fill_round_rect(&base, rrect(p_r.left, p_r.top, p_r.right, p_r.bottom, 5.0), with_alpha(t.pin_color, 0.22));
+                            fill_round_rect(&base, rrect(p_r.left, p_r.top, p_r.right, p_r.bottom, 6.0), with_alpha(t.pin_color, 0.22));
                         }
+                        let pc = if item.pinned || p_hov { t.pin_color } else { t.text_muted };
                         icon_pin(
                             &base,
                             stroke,
                             (p_r.left + p_r.right) * 0.5,
                             (p_r.top + p_r.bottom) * 0.5,
-                            if item.pinned || p_hov { t.pin_color } else { t.text_muted },
+                            with_alpha(pc, pc.a * a_mul),
                             item.pinned,
                         );
 
                         if d_hov {
-                            fill_round_rect(&base, rrect(d_r.left, d_r.top, d_r.right, d_r.bottom, 5.0), with_alpha(t.danger_color, 0.22));
+                            fill_round_rect(&base, rrect(d_r.left, d_r.top, d_r.right, d_r.bottom, 6.0), with_alpha(t.danger_color, 0.22));
                         }
+                        let dc = if d_hov { t.danger_color } else { t.text_muted };
                         icon_close(
                             &base,
                             stroke,
                             (d_r.left + d_r.right) * 0.5,
                             (d_r.top + d_r.bottom) * 0.5,
-                            if d_hov { t.danger_color } else { t.text_muted },
+                            with_alpha(dc, dc.a * a_mul),
                         );
                     }
 
@@ -874,34 +1008,34 @@ impl PaletteWindow {
             if max_s > 1.0 {
                 let view_h = lb - HEADER_H - LIST_PAD_Y * 2.0;
                 let total_h = self.content_height();
-                let track_h = lb - HEADER_H - 12.0;
-                let thumb_h = ((view_h / total_h) * track_h).clamp(20.0, track_h);
+                let track_h = lb - HEADER_H - 16.0;
+                let thumb_h = ((view_h / total_h) * track_h).clamp(24.0, track_h);
                 let ratio = (self.scroll_y / max_s).clamp(0.0, 1.0);
-                let thumb_y = HEADER_H + 6.0 + ratio * (track_h - thumb_h);
+                let thumb_y = HEADER_H + 8.0 + ratio * (track_h - thumb_h);
                 fill_round_rect(
                     &base,
-                    rrect(w - 5.0, thumb_y, w - 2.5, thumb_y + thumb_h, 1.5),
+                    rrect(w - 5.5, thumb_y, w - 2.5, thumb_y + thumb_h, 1.5),
                     with_alpha(t.text_primary, 0.28),
                 );
             }
 
             // ---- Contextual Queue Strip (ONLY visible when queue has items) ----
             if self.counts.3 > 0 {
-                draw_line(&base, 10.0, lb, w - 10.0, lb, t.divider_subtle, 1.0);
+                draw_line(&base, 12.0, lb, w - 12.0, lb, t.divider_subtle, 1.0);
                 draw_text(
                     &base,
                     &format!("Queue ({})", self.counts.3),
                     &self.d2d.fmt_small,
-                    rect(12.0, lb, 180.0, h),
+                    rect(14.0, lb, 200.0, h),
                     t.text_secondary,
                 );
                 let (paste_r, clear_r) = self.footer_btn_rects();
                 let paste_hov = self.hover == Some(HoverAction::PasteAllBtn);
-                let paste_rr = rrect(paste_r.left, paste_r.top, paste_r.right, paste_r.bottom, 6.0);
+                let paste_rr = rrect(paste_r.left, paste_r.top, paste_r.right, paste_r.bottom, 7.0);
                 fill_round_rect(
                     &base,
                     paste_rr,
-                    if paste_hov { t.accent } else { with_alpha(t.accent, 0.88) },
+                    if paste_hov { t.accent } else { with_alpha(t.accent, 0.90) },
                 );
                 stroke_specular_round_rect(
                     &base,
@@ -914,7 +1048,7 @@ impl PaletteWindow {
 
                 let clear_hov = self.hover == Some(HoverAction::ClearQueueBtn);
                 if clear_hov {
-                    fill_round_rect(&base, rrect(clear_r.left, clear_r.top, clear_r.right, clear_r.bottom, 6.0), with_alpha(t.danger_color, 0.20));
+                    fill_round_rect(&base, rrect(clear_r.left, clear_r.top, clear_r.right, clear_r.bottom, 7.0), with_alpha(t.danger_color, 0.20));
                 }
                 icon_close(
                     &base,
@@ -937,7 +1071,7 @@ impl PaletteWindow {
                 if let Some(item) = self.items.get(i) {
                     let id = item.id;
                     let shift = is_down(VK_SHIFT.0);
-                    self.hide();
+                    self.hide_quick();
                     (self.on_event)(AppEvent::PasteClip {
                         id,
                         plain_text: shift,
@@ -970,11 +1104,11 @@ impl PaletteWindow {
                 self.refresh_data(false);
             }
             HoverAction::SnipBtn => {
-                self.hide();
+                self.finish_hide();
                 (self.on_event)(AppEvent::StartSnip);
             }
             HoverAction::PasteAllBtn => {
-                self.hide();
+                self.hide_quick();
                 (self.on_event)(AppEvent::PasteAllQueue);
             }
             HoverAction::ClearQueueBtn => {
@@ -1002,6 +1136,7 @@ impl PaletteWindow {
             x if x == VK_UP.0 => {
                 if !self.items.is_empty() && self.selected_idx > 0 {
                     self.selected_idx -= 1;
+                    self.hover_alpha = 0.25;
                     self.ensure_selected_visible();
                     self.render();
                 }
@@ -1009,6 +1144,7 @@ impl PaletteWindow {
             x if x == VK_DOWN.0 => {
                 if !self.items.is_empty() && self.selected_idx + 1 < self.items.len() {
                     self.selected_idx += 1;
+                    self.hover_alpha = 0.25;
                     self.ensure_selected_visible();
                     self.render();
                 }
@@ -1020,11 +1156,11 @@ impl PaletteWindow {
             }
             x if x == VK_RETURN.0 => {
                 if ctrl && self.counts.3 > 0 {
-                    self.hide();
+                    self.hide_quick();
                     (self.on_event)(AppEvent::PasteAllQueue);
                 } else if let Some(item) = self.items.get(self.selected_idx) {
                     let id = item.id;
-                    self.hide();
+                    self.hide_quick();
                     (self.on_event)(AppEvent::PasteClip {
                         id,
                         plain_text: shift,
@@ -1069,7 +1205,7 @@ impl PaletteWindow {
                 let idx = (x - b'1' as u16) as usize;
                 if let Some(item) = self.items.get(idx) {
                     let id = item.id;
-                    self.hide();
+                    self.hide_quick();
                     (self.on_event)(AppEvent::PasteClip {
                         id,
                         plain_text: shift,
@@ -1139,6 +1275,8 @@ unsafe extern "system" fn palette_wndproc(
             WM_DPICHANGED => {
                 this.dpi = (wparam.0 & 0xFFFF) as f32;
                 let suggested = &*(lparam.0 as *const windows::Win32::Foundation::RECT);
+                this.base_x_px = suggested.left;
+                this.base_y_px = suggested.top;
                 let _ = SetWindowPos(
                     hwnd,
                     HWND_TOPMOST,
@@ -1163,6 +1301,7 @@ unsafe extern "system" fn palette_wndproc(
                     if let Some(HoverAction::Row(i)) = hit {
                         if this.selected_idx != i {
                             this.selected_idx = i;
+                            this.hover_alpha = 0.25;
                             this.start_anim();
                         }
                     }
@@ -1179,7 +1318,7 @@ unsafe extern "system" fn palette_wndproc(
             }
             WM_MOUSEWHEEL => {
                 let delta = ((wparam.0 >> 16) as u16 as i16) as f32;
-                let step = -(delta / 120.0) * 52.0;
+                let step = -(delta / 120.0) * 64.0;
                 let max_s = this.max_scroll();
                 this.target_scroll_y = (this.target_scroll_y + step).clamp(0.0, max_s);
                 this.start_anim();

@@ -317,6 +317,7 @@ pub enum AppEvent {
     SnipCompleted(SnipRequest),
     CopyColorHex(String),
     EdgeDropCompleted { clip: NewClip, queue: bool },
+    EdgeDropImageUrl { url: String, queue: bool },
     ToggleEdgeDrop,
     TogglePause,
     ToggleStartup,

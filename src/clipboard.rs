@@ -1,14 +1,14 @@
-use crate::capture::{decode_png_to_rgba, make_image_pair_from_rgba, rgba_to_bgra};
+use crate::capture::{decode_png_to_rgba, make_lossless_image_clip, rgba_to_bgra};
 use crate::model::{ClipItem, ClipKind, NewClip, NewClipPayload};
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HANDLE, HGLOBAL, HWND};
 use windows::Win32::Graphics::Gdi::{BITMAPINFOHEADER, BI_BITFIELDS, BI_RGB};
 use windows::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
-    RegisterClipboardFormatW, SetClipboardData,
+    CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber,
+    IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
 };
 use windows::Win32::System::Memory::{
     GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE, GMEM_ZEROINIT,
@@ -26,8 +26,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetForegroundWindow, GetWindowTextW, GetWindowThreadProcessId, SetForegroundWindow,
 };
 
-static IGNORED_WRITE_SEQ: AtomicU64 = AtomicU64::new(0);
-static LAST_IGNORED_TIME_MS: AtomicU64 = AtomicU64::new(0);
+// Tracks the exact Windows clipboard sequence number produced by our own write
+// so fast back-to-back user copies are never dropped.
+static SELF_WRITE_PENDING: AtomicU32 = AtomicU32::new(0); // 1 while writing inside OpenClipboard..CloseClipboard
+static LAST_SELF_WRITE_SEQ: AtomicU32 = AtomicU32::new(0);
 
 const PASSWORD_MANAGERS: &[&str] = &[
     "keepass",
@@ -41,24 +43,38 @@ const PASSWORD_MANAGERS: &[&str] = &[
     "nordpass",
 ];
 
-fn now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
+pub fn mark_self_write_begin() {
+    SELF_WRITE_PENDING.store(1, Ordering::SeqCst);
 }
 
-pub fn mark_self_write() {
-    IGNORED_WRITE_SEQ.fetch_add(1, Ordering::SeqCst);
-    LAST_IGNORED_TIME_MS.store(now_ms(), Ordering::SeqCst);
+pub fn mark_self_write_end() {
+    let seq = unsafe { GetClipboardSequenceNumber() };
+    LAST_SELF_WRITE_SEQ.store(seq, Ordering::SeqCst);
+    SELF_WRITE_PENDING.store(0, Ordering::SeqCst);
+}
+
+pub fn should_ignore_seq(current_seq: u32, last_self_seq: u32, pending: bool) -> bool {
+    if pending {
+        return true;
+    }
+    last_self_seq != 0 && current_seq == last_self_seq
 }
 
 pub fn should_ignore_recent_self_write() -> bool {
-    let last = LAST_IGNORED_TIME_MS.load(Ordering::SeqCst);
-    if last == 0 {
-        return false;
+    let pending = SELF_WRITE_PENDING.load(Ordering::SeqCst) != 0;
+    let last_seq = LAST_SELF_WRITE_SEQ.load(Ordering::SeqCst);
+    let current_seq = unsafe { GetClipboardSequenceNumber() };
+    if should_ignore_seq(current_seq, last_seq, pending) {
+        if !pending && current_seq == last_seq {
+            LAST_SELF_WRITE_SEQ.store(0, Ordering::SeqCst);
+        }
+        true
+    } else {
+        if last_seq != 0 && current_seq != last_seq {
+            LAST_SELF_WRITE_SEQ.store(0, Ordering::SeqCst);
+        }
+        false
     }
-    now_ms().saturating_sub(last) < 600
 }
 
 fn wide_null(s: &str) -> Vec<u16> {
@@ -262,25 +278,23 @@ pub fn read_current_clipboard(hwnd: HWND) -> Result<Option<NewClip>, String> {
             }
         }
 
-        // 2. Images: prefer native PNG stream (preserves alpha & lossless pixels), else CF_DIBV5 / CF_DIB
+        // 2. Images: prefer native PNG stream (100% lossless verbatim via WIC fallback), else CF_DIBV5 / CF_DIB
         let fmt_png = reg_format("PNG");
         if fmt_png != 0 {
             if let Some(png_bytes) = read_format_bytes(fmt_png) {
-                if let Ok((rgba, w, h)) = decode_png_to_rgba(&png_bytes) {
-                    if let Ok((full_png, thumb_png)) = make_image_pair_from_rgba(&rgba, w, h) {
-                        return Ok(Some(NewClip {
-                            payload: NewClipPayload::Image {
-                                png_bytes: full_png,
-                                thumb_png_bytes: thumb_png,
-                                width: w,
-                                height: h,
-                            },
-                            source_app,
-                            source_title,
-                            pinned: false,
-                            ocr_text: None,
-                        }));
-                    }
+                if let Ok((full_png, thumb_png, w, h)) = make_lossless_image_clip(&png_bytes) {
+                    return Ok(Some(NewClip {
+                        payload: NewClipPayload::Image {
+                            png_bytes: full_png,
+                            thumb_png_bytes: thumb_png,
+                            width: w,
+                            height: h,
+                        },
+                        source_app,
+                        source_title,
+                        pinned: false,
+                        ocr_text: None,
+                    }));
                 }
             }
         }
@@ -288,7 +302,9 @@ pub fn read_current_clipboard(hwnd: HWND) -> Result<Option<NewClip>, String> {
         for fmt in [CF_DIBV5.0 as u32, CF_DIB.0 as u32] {
             if let Some(dib_bytes) = read_format_bytes(fmt) {
                 if let Ok((rgba, w, h)) = decode_dib_to_rgba(&dib_bytes) {
-                    if let Ok((full_png, thumb_png)) = make_image_pair_from_rgba(&rgba, w, h) {
+                    if let Ok((full_png, thumb_png)) =
+                        crate::capture::make_image_pair_from_rgba(&rgba, w, h)
+                    {
                         return Ok(Some(NewClip {
                             payload: NewClipPayload::Image {
                                 png_bytes: full_png,
@@ -532,48 +548,54 @@ unsafe fn set_clipboard_bytes(fmt: u32, bytes: &[u8]) -> Result<(), String> {
 }
 
 pub fn write_text_to_clipboard(hwnd: HWND, text: &str, html: Option<&str>) -> Result<(), String> {
-    mark_self_write();
-    let _guard = ClipboardGuard::open(hwnd)?;
-    unsafe {
-        EmptyClipboard().map_err(|e| format!("EmptyClipboard: {e}"))?;
-        let w = wide_null(text);
-        let bytes = std::slice::from_raw_parts(w.as_ptr() as *const u8, w.len() * 2);
-        set_clipboard_bytes(CF_UNICODETEXT.0 as u32, bytes)?;
-        if let Some(h) = html {
-            let fmt_html = reg_format("HTML Format");
-            if fmt_html != 0 {
-                let mut hb = h.as_bytes().to_vec();
-                if !hb.ends_with(&[0]) {
-                    hb.push(0);
+    mark_self_write_begin();
+    let res = (|| -> Result<(), String> {
+        let _guard = ClipboardGuard::open(hwnd)?;
+        unsafe {
+            EmptyClipboard().map_err(|e| format!("EmptyClipboard: {e}"))?;
+            let w = wide_null(text);
+            let bytes = std::slice::from_raw_parts(w.as_ptr() as *const u8, w.len() * 2);
+            set_clipboard_bytes(CF_UNICODETEXT.0 as u32, bytes)?;
+            if let Some(h) = html {
+                let fmt_html = reg_format("HTML Format");
+                if fmt_html != 0 {
+                    let mut hb = h.as_bytes().to_vec();
+                    if !hb.ends_with(&[0]) {
+                        hb.push(0);
+                    }
+                    let _ = set_clipboard_bytes(fmt_html, &hb);
                 }
-                let _ = set_clipboard_bytes(fmt_html, &hb);
             }
         }
-    }
-    Ok(())
+        Ok(())
+    })();
+    mark_self_write_end();
+    res
 }
 
 pub fn write_image_to_clipboard(hwnd: HWND, png_bytes: &[u8]) -> Result<(), String> {
     let (rgba, width, height) = decode_png_to_rgba(png_bytes)?;
     let dib = encode_rgba_to_dib(&rgba, width, height);
 
-    mark_self_write();
-    let _guard = ClipboardGuard::open(hwnd)?;
-    unsafe {
-        EmptyClipboard().map_err(|e| format!("EmptyClipboard: {e}"))?;
-        // Write BOTH PNG (lossless alpha for modern apps) and CF_DIB (universal Windows compatibility).
-        let fmt_png = reg_format("PNG");
-        if fmt_png != 0 {
-            let _ = set_clipboard_bytes(fmt_png, png_bytes);
+    mark_self_write_begin();
+    let res = (|| -> Result<(), String> {
+        let _guard = ClipboardGuard::open(hwnd)?;
+        unsafe {
+            EmptyClipboard().map_err(|e| format!("EmptyClipboard: {e}"))?;
+            // Write BOTH PNG (lossless alpha for modern apps) and CF_DIB (universal Windows compatibility).
+            let fmt_png = reg_format("PNG");
+            if fmt_png != 0 {
+                let _ = set_clipboard_bytes(fmt_png, png_bytes);
+            }
+            set_clipboard_bytes(CF_DIB.0 as u32, &dib)?;
         }
-        set_clipboard_bytes(CF_DIB.0 as u32, &dib)?;
-    }
-    Ok(())
+        Ok(())
+    })();
+    mark_self_write_end();
+    res
 }
 
 pub fn write_files_to_clipboard(hwnd: HWND, paths: &[String]) -> Result<(), String> {
-    mark_self_write();
-    let _guard = ClipboardGuard::open(hwnd)?;
     // DROPFILES struct: 20 bytes (pFiles=20, pt.x=0, pt.y=0, fNC=0, fWide=1)
     let mut payload = Vec::new();
     payload.extend_from_slice(&20u32.to_le_bytes());
@@ -589,11 +611,17 @@ pub fn write_files_to_clipboard(hwnd: HWND, paths: &[String]) -> Result<(), Stri
     }
     payload.extend_from_slice(&0u16.to_le_bytes()); // double-null terminator
 
-    unsafe {
-        EmptyClipboard().map_err(|e| format!("EmptyClipboard: {e}"))?;
-        set_clipboard_bytes(CF_HDROP.0 as u32, &payload)?;
-    }
-    Ok(())
+    mark_self_write_begin();
+    let res = (|| -> Result<(), String> {
+        let _guard = ClipboardGuard::open(hwnd)?;
+        unsafe {
+            EmptyClipboard().map_err(|e| format!("EmptyClipboard: {e}"))?;
+            set_clipboard_bytes(CF_HDROP.0 as u32, &payload)?;
+        }
+        Ok(())
+    })();
+    mark_self_write_end();
+    res
 }
 
 pub fn write_clip_to_clipboard(
@@ -748,5 +776,14 @@ mod tests {
         assert!(is_password_manager_app(Some("1Password")));
         assert!(!is_password_manager_app(Some("Code")));
         assert!(!is_password_manager_app(None));
+    }
+
+    #[test]
+    fn exact_sequence_self_write_filter() {
+        assert!(should_ignore_seq(12, 10, true));
+        assert!(should_ignore_seq(10, 10, false));
+        // Rapid consecutive user copy increments sequence number -> MUST be captured!
+        assert!(!should_ignore_seq(11, 10, false));
+        assert!(!should_ignore_seq(11, 0, false));
     }
 }

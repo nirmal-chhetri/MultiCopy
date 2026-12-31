@@ -9,9 +9,10 @@ use crate::ui::d2d::{
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, Ordering};
+use std::time::Instant;
 use windows::core::{implement, PCWSTR};
 use windows::Win32::Foundation::{
-    HGLOBAL, HINSTANCE, HWND, LPARAM, LRESULT, POINT, POINTL, RECT, WPARAM,
+    COLORREF, HGLOBAL, HINSTANCE, HWND, LPARAM, LRESULT, POINT, POINTL, RECT, WPARAM,
 };
 use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D_SIZE_U};
 use windows::Win32::Graphics::Direct2D::{
@@ -20,6 +21,11 @@ use windows::Win32::Graphics::Direct2D::{
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, EndPaint, GetMonitorInfoW, MonitorFromPoint, ValidateRect, MONITORINFO,
     MONITOR_DEFAULTTONEAREST, PAINTSTRUCT,
+};
+use windows::Win32::Networking::WinHttp::{
+    WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpReadData,
+    WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetTimeouts, WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+    WINHTTP_FLAG_SECURE,
 };
 use windows::Win32::System::Com::{
     IDataObject, DVASPECT_CONTENT, FORMATETC, TYMED_HGLOBAL, TYMED_ISTREAM,
@@ -36,23 +42,28 @@ use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Shell::{DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, GetForegroundWindow,
-    GetWindowRect, PostMessageW, RegisterClassW, SetWindowLongPtrW,
-    SetWindowPos, ShowWindow, SetWindowsHookExW, UnhookWindowsHookEx, CREATESTRUCTW,
-    GWLP_USERDATA, HHOOK, HWND_TOPMOST, MSLLHOOKSTRUCT, SWP_NOACTIVATE, SW_HIDE,
-    SW_SHOWNOACTIVATE, WH_MOUSE_LL, WM_APP, WM_CREATE, WM_DESTROY, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_PAINT, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    GetWindowRect, KillTimer, PostMessageW, RegisterClassW, SetLayeredWindowAttributes,
+    SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, SetWindowsHookExW,
+    UnhookWindowsHookEx, CREATESTRUCTW, GWLP_USERDATA, HHOOK, HWND_TOPMOST, LWA_ALPHA,
+    MSLLHOOKSTRUCT, SWP_NOACTIVATE, SW_HIDE, SW_SHOWNOACTIVATE, WH_MOUSE_LL, WM_APP, WM_CREATE,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_TIMER, WNDCLASSW,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 const EDGE_CLASS: &str = "MultiCopyEdgeDropShelf";
 pub const WM_EDGE_ARM: u32 = WM_APP + 20;
 pub const WM_EDGE_DISARM: u32 = WM_APP + 21;
 
-const SENSOR_W_DIP: f32 = 20.0;
-const SENSOR_H_DIP: f32 = 220.0;
-const PILL_W_DIP: f32 = 104.0;
-const PILL_H_DIP: f32 = 136.0;
-const EDGE_TRIGGER_PX: i32 = 26;
-const MIN_DRAG_PX: i32 = 24;
+const TIMER_DISARM_GRACE: usize = 71;
+const TIMER_EDGE_ANIM: usize = 72;
+
+const SENSOR_W_DIP: f32 = 28.0;
+const SENSOR_H_DIP: f32 = 260.0;
+const PILL_W_DIP: f32 = 122.0;
+const PILL_H_DIP: f32 = 156.0;
+const EDGE_TRIGGER_PX: i32 = 42;
+const MIN_DRAG_PX: i32 = 20;
+const DISARM_GRACE_MS: u32 = 280;
 
 // Lock-free atomics for near-zero-cost WH_MOUSE_LL fast path.
 static HOOK_MSG_HWND: AtomicIsize = AtomicIsize::new(0);
@@ -84,6 +95,12 @@ fn drag_dist_ok(x0: i32, y0: i32, x1: i32, y1: i32) -> bool {
     let dx = x1 - x0;
     let dy = y1 - y0;
     dx * dx + dy * dy >= MIN_DRAG_PX * MIN_DRAG_PX
+}
+
+#[inline]
+fn ease_out_cubic(t: f32) -> f32 {
+    let inv = 1.0 - t.clamp(0.0, 1.0);
+    1.0 - inv * inv * inv
 }
 
 unsafe extern "system" fn mouse_ll_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -135,7 +152,7 @@ unsafe extern "system" fn mouse_ll_proc(code: i32, wparam: WPARAM, lparam: LPARA
                                 let _ = PostMessageW(target, WM_EDGE_ARM, WPARAM(0), LPARAM(lp as isize));
                             }
                         }
-                    } else if !near && EDGE_ARMED.load(Ordering::Relaxed) && x < mi.rcMonitor.right - 130 {
+                    } else if !near && EDGE_ARMED.load(Ordering::Relaxed) && x < mi.rcMonitor.right - 160 {
                         EDGE_ARMED.store(false, Ordering::Relaxed);
                         let target = HWND(HOOK_MSG_HWND.load(Ordering::Relaxed) as *mut _);
                         if !target.0.is_null() {
@@ -172,18 +189,34 @@ unsafe extern "system" fn mouse_ll_proc(code: i32, wparam: WPARAM, lparam: LPARA
     CallNextHookEx(HHOOK::default(), code, wparam, lparam)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ShelfAnim {
+    None,
+    Expanding,
+    Closing,
+}
+
 struct ShelfState {
     hwnd: HWND,
     d2d: Option<Rc<D2dContext>>,
     rt: Option<ID2D1HwndRenderTarget>,
     theme: Theme,
     dpi: f32,
+    visible: bool,
     expanded: bool,
     queue_mode: bool,
     anchor_y: i32,
     monitor_right: i32,
     monitor_top: i32,
     monitor_bottom: i32,
+    anim: ShelfAnim,
+    anim_start: Instant,
+    curr_w: f32,
+    curr_h: f32,
+    start_w: f32,
+    start_h: f32,
+    curr_alpha: u8,
+    start_alpha: u8,
     on_event: Box<dyn FnMut(AppEvent)>,
 }
 
@@ -197,7 +230,69 @@ impl ShelfState {
         Some(ctx)
     }
 
+    fn cancel_grace_timer(&self) {
+        unsafe {
+            let _ = KillTimer(self.hwnd, TIMER_DISARM_GRACE);
+        }
+    }
+
+    fn start_grace_timer(&self) {
+        if !self.visible {
+            return;
+        }
+        unsafe {
+            let _ = KillTimer(self.hwnd, TIMER_DISARM_GRACE);
+            let _ = SetTimer(self.hwnd, TIMER_DISARM_GRACE, DISARM_GRACE_MS, None);
+        }
+    }
+
+    fn start_anim(&mut self, mode: ShelfAnim) {
+        self.anim = mode;
+        self.anim_start = Instant::now();
+        self.start_w = self.curr_w;
+        self.start_h = self.curr_h;
+        self.start_alpha = self.curr_alpha;
+        unsafe {
+            let _ = SetTimer(self.hwnd, TIMER_EDGE_ANIM, 8, None);
+        }
+    }
+
+    fn stop_anim(&mut self) {
+        self.anim = ShelfAnim::None;
+        unsafe {
+            let _ = KillTimer(self.hwnd, TIMER_EDGE_ANIM);
+        }
+    }
+
+    fn apply_flush_geometry(&self, w_dip: f32, h_dip: f32, alpha: u8) {
+        unsafe {
+            let scale = self.dpi / 96.0;
+            let w_px = (w_dip * scale).round() as i32;
+            let h_px = (h_dip * scale).round() as i32;
+            // Dock FLUSH against monitor_right (zero gap) so cursor at extreme edge never triggers DragLeave!
+            let x = self.monitor_right - w_px;
+            let y = (self.anchor_y - h_px / 2).clamp(
+                self.monitor_top + 4,
+                (self.monitor_bottom - h_px - 4).max(self.monitor_top + 4),
+            );
+            let _ = SetLayeredWindowAttributes(self.hwnd, COLORREF(0), alpha, LWA_ALPHA);
+            let _ = SetWindowPos(
+                self.hwnd,
+                HWND_TOPMOST,
+                x,
+                y,
+                w_px,
+                h_px,
+                SWP_NOACTIVATE,
+            );
+        }
+    }
+
     fn show_sensor(&mut self, cursor_x: i32, cursor_y: i32) {
+        self.cancel_grace_timer();
+        if self.expanded && self.visible {
+            return;
+        }
         unsafe {
             let hmon = MonitorFromPoint(
                 POINT {
@@ -219,58 +314,52 @@ impl ShelfState {
             self.anchor_y = cursor_y;
             self.expanded = false;
             self.queue_mode = false;
+            self.visible = true;
+            self.stop_anim();
             self.dpi = GetDpiForWindow(self.hwnd).max(96) as f32;
-            let scale = self.dpi / 96.0;
-            let w_px = (SENSOR_W_DIP * scale).round() as i32;
-            let h_px = (SENSOR_H_DIP * scale).round() as i32;
-            let x = self.monitor_right - w_px;
-            let y = (cursor_y - h_px / 2).clamp(
-                self.monitor_top,
-                (self.monitor_bottom - h_px).max(self.monitor_top),
-            );
-            let _ = SetWindowPos(
-                self.hwnd,
-                HWND_TOPMOST,
-                x,
-                y,
-                w_px,
-                h_px,
-                SWP_NOACTIVATE,
-            );
+            self.curr_w = SENSOR_W_DIP;
+            self.curr_h = SENSOR_H_DIP;
+            self.curr_alpha = 200;
+            self.apply_flush_geometry(self.curr_w, self.curr_h, self.curr_alpha);
             let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
-            // Render a whisper-subtle edge strip immediately (zero wait on DragEnter).
-            self.render(SENSOR_W_DIP, SENSOR_H_DIP);
+            self.render(self.curr_w, self.curr_h);
         }
     }
 
     fn expand(&mut self, queue_mode: bool) {
+        self.cancel_grace_timer();
+        self.visible = true;
         self.expanded = true;
         self.queue_mode = queue_mode;
-        unsafe {
-            let scale = self.dpi / 96.0;
-            let w_px = (PILL_W_DIP * scale).round() as i32;
-            let h_px = (PILL_H_DIP * scale).round() as i32;
-            let pad = (6.0 * scale).round() as i32;
-            let x = self.monitor_right - w_px - pad;
-            let y = (self.anchor_y - h_px / 2).clamp(
-                self.monitor_top + pad,
-                (self.monitor_bottom - h_px - pad).max(self.monitor_top + pad),
-            );
-            let _ = SetWindowPos(
-                self.hwnd,
-                HWND_TOPMOST,
-                x,
-                y,
-                w_px,
-                h_px,
-                SWP_NOACTIVATE,
-            );
-            let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
-            self.render(PILL_W_DIP, PILL_H_DIP);
+        if self.curr_w < 36.0 {
+            self.curr_w = 42.0;
+            self.curr_h = PILL_H_DIP;
+            self.curr_alpha = 140;
         }
+        self.apply_flush_geometry(self.curr_w, self.curr_h, self.curr_alpha);
+        unsafe {
+            let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+        }
+        self.start_anim(ShelfAnim::Expanding);
+        self.render(self.curr_w, self.curr_h);
     }
 
-    fn hide(&mut self) {
+    fn begin_hide_smooth(&mut self) {
+        self.cancel_grace_timer();
+        if !self.visible {
+            return;
+        }
+        if !self.expanded {
+            self.hide_now();
+            return;
+        }
+        self.start_anim(ShelfAnim::Closing);
+    }
+
+    fn hide_now(&mut self) {
+        self.cancel_grace_timer();
+        self.stop_anim();
+        self.visible = false;
         self.expanded = false;
         self.queue_mode = false;
         self.rt = None;
@@ -279,6 +368,40 @@ impl ShelfState {
             let _ = ShowWindow(self.hwnd, SW_HIDE);
         }
         crate::trim_working_set();
+    }
+
+    fn tick_anim(&mut self) {
+        let elapsed_ms = self.anim_start.elapsed().as_secs_f32() * 1000.0;
+        match self.anim {
+            ShelfAnim::None => {
+                self.stop_anim();
+            }
+            ShelfAnim::Expanding => {
+                let p = ease_out_cubic(elapsed_ms / 220.0);
+                self.curr_w = self.start_w + (PILL_W_DIP - self.start_w) * p;
+                self.curr_h = self.start_h + (PILL_H_DIP - self.start_h) * p;
+                self.curr_alpha =
+                    (self.start_alpha as f32 + (255.0 - self.start_alpha as f32) * p).round() as u8;
+                self.apply_flush_geometry(self.curr_w, self.curr_h, self.curr_alpha);
+                self.render(self.curr_w, self.curr_h);
+                if elapsed_ms >= 220.0 {
+                    self.curr_w = PILL_W_DIP;
+                    self.curr_h = PILL_H_DIP;
+                    self.curr_alpha = 255;
+                    self.stop_anim();
+                }
+            }
+            ShelfAnim::Closing => {
+                let p = ease_out_cubic(elapsed_ms / 180.0);
+                self.curr_w = self.start_w + (36.0 - self.start_w) * p;
+                self.curr_alpha = (self.start_alpha as f32 * (1.0 - p)).round() as u8;
+                self.apply_flush_geometry(self.curr_w, self.curr_h, self.curr_alpha);
+                self.render(self.curr_w, self.curr_h);
+                if elapsed_ms >= 180.0 {
+                    self.hide_now();
+                }
+            }
+        }
     }
 
     fn ensure_rt(&mut self, d2d: &D2dContext, w_px: u32, h_px: u32) {
@@ -321,65 +444,67 @@ impl ShelfState {
             }));
 
             if !self.expanded {
-                // Nearly invisible right-edge handle so users sense the drop dock without visual noise.
-                let bar = rrect(w - 5.0, h * 0.25, w - 1.5, h * 0.75, 2.0);
-                fill_round_rect(&base, bar, with_alpha(t.accent_fg, 0.55));
+                // Soft translucent edge glow bar inviting the drop
+                let bar = rrect(w - 7.0, h * 0.22, w - 2.0, h * 0.78, 2.5);
+                fill_round_rect(&base, bar, with_alpha(t.accent_fg, 0.72));
             } else {
-                let outer = rrect(0.5, 0.5, w - 0.5, h - 0.5, 14.0);
+                // Extend slightly off right edge so left corners are silky rounded, right edge sits flush.
+                let outer = rrect(0.5, 0.5, w + 12.0, h - 0.5, 16.0);
                 fill_glass_surface(&base, outer, t.glass_top, t.glass_mid, t.glass_bot);
                 if self.queue_mode {
-                    fill_round_rect(&base, outer, with_alpha(t.pin_color, 0.14));
+                    fill_round_rect(&base, outer, with_alpha(t.pin_color, 0.16));
                     stroke_specular_round_rect(
                         &base,
                         outer,
-                        with_alpha(t.pin_color, 0.70),
+                        with_alpha(t.pin_color, 0.78),
                         with_alpha(t.pin_color, 0.22),
                         1.4,
                     );
                 } else {
-                    fill_round_rect(&base, outer, with_alpha(t.accent, 0.12));
+                    fill_round_rect(&base, outer, with_alpha(t.accent, 0.14));
                     stroke_specular_round_rect(
                         &base,
                         outer,
-                        with_alpha(t.accent_fg, 0.72),
+                        with_alpha(t.accent_fg, 0.80),
                         t.specular_outer_bot,
                         1.4,
                     );
                 }
 
-                // Crisp minimalist rounded arrow-into-tray icon
-                let cx = w * 0.5;
-                let cy = h * 0.40;
-                let ic_col = if self.queue_mode {
-                    t.pin_color
-                } else {
-                    t.accent_fg
-                };
-                draw_line_styled(&base, cx, cy - 12.0, cx, cy + 5.0, ic_col, 2.2, Some(stroke));
-                draw_line_styled(&base, cx - 7.0, cy - 1.5, cx, cy + 5.5, ic_col, 2.2, Some(stroke));
-                draw_line_styled(&base, cx + 7.0, cy - 1.5, cx, cy + 5.5, ic_col, 2.2, Some(stroke));
-                draw_line_styled(&base, cx - 11.0, cy + 12.0, cx + 11.0, cy + 12.0, ic_col, 2.0, Some(stroke));
+                if w >= 76.0 {
+                    let cx = w * 0.5;
+                    let cy = h * 0.39;
+                    let ic_col = if self.queue_mode {
+                        t.pin_color
+                    } else {
+                        t.accent_fg
+                    };
+                    draw_line_styled(&base, cx, cy - 13.0, cx, cy + 5.0, ic_col, 2.2, Some(stroke));
+                    draw_line_styled(&base, cx - 7.5, cy - 2.0, cx, cy + 5.5, ic_col, 2.2, Some(stroke));
+                    draw_line_styled(&base, cx + 7.5, cy - 2.0, cx, cy + 5.5, ic_col, 2.2, Some(stroke));
+                    draw_line_styled(&base, cx - 12.0, cy + 12.5, cx + 12.0, cy + 12.5, ic_col, 2.0, Some(stroke));
 
-                let label = if self.queue_mode {
-                    "Drop to\nQueue"
-                } else {
-                    "Drop to\nCopy"
-                };
-                draw_text(
-                    &base,
-                    label,
-                    &d2d.fmt_small_center,
-                    rect(8.0, h * 0.56, w - 8.0, h - 22.0),
-                    t.text_primary,
-                );
-                let hint = if self.queue_mode { "Queue" } else { "Shift Queue" };
-                draw_text(
-                    &base,
-                    hint,
-                    &d2d.fmt_small_center,
-                    rect(6.0, h - 24.0, w - 6.0, h - 6.0),
-                    t.text_muted,
-                );
+                    let label = if self.queue_mode {
+                        "Drop to\nQueue"
+                    } else {
+                        "Drop to\nCopy"
+                    };
+                    draw_text(
+                        &base,
+                        label,
+                        &d2d.fmt_small_center,
+                        rect(8.0, h * 0.55, w - 8.0, h - 24.0),
+                        t.text_primary,
+                    );
+                    let hint = if self.queue_mode { "Queued" } else { "Shift Queue" };
+                    draw_text(
+                        &base,
+                        hint,
+                        &d2d.fmt_small_center,
+                        rect(6.0, h - 26.0, w - 6.0, h - 8.0),
+                        t.text_muted,
+                    );
+                }
             }
 
             if rt.EndDraw(None, None).is_err() {
@@ -427,9 +552,11 @@ impl IDropTarget_Impl for ShelfDropTarget_Impl {
     ) -> windows::core::Result<()> {
         let queue_mode = (grfkeystate.0 & MK_SHIFT.0) != 0;
         let mut s = self.state.borrow_mut();
+        s.cancel_grace_timer();
         if s.expanded && s.queue_mode != queue_mode {
             s.queue_mode = queue_mode;
-            s.render(PILL_W_DIP, PILL_H_DIP);
+            let (w, h) = (s.curr_w, s.curr_h);
+            s.render(w, h);
         }
         unsafe {
             if !pdweffect.is_null() {
@@ -444,7 +571,7 @@ impl IDropTarget_Impl for ShelfDropTarget_Impl {
     }
 
     fn DragLeave(&self) -> windows::core::Result<()> {
-        self.state.borrow_mut().hide();
+        self.state.borrow_mut().begin_hide_smooth();
         Ok(())
     }
 
@@ -456,17 +583,18 @@ impl IDropTarget_Impl for ShelfDropTarget_Impl {
         pdweffect: *mut DROPEFFECT,
     ) -> windows::core::Result<()> {
         let queue = (grfkeystate.0 & MK_SHIFT.0) != 0;
-        let extracted = pdataobj.and_then(extract_new_clip);
+        let evt = pdataobj.and_then(|d| extract_drop_event(d, queue));
         let mut s = self.state.borrow_mut();
-        s.hide();
+        s.cancel_grace_timer();
+        s.begin_hide_smooth();
         EDGE_ARMED.store(false, Ordering::Relaxed);
-        if let Some(clip) = extracted {
+        if let Some(event) = evt {
             unsafe {
                 if !pdweffect.is_null() {
                     *pdweffect = DROPEFFECT_COPY;
                 }
             }
-            (s.on_event)(AppEvent::EdgeDropCompleted { clip, queue });
+            (s.on_event)(event);
         } else if !pdweffect.is_null() {
             unsafe {
                 *pdweffect = DROPEFFECT_NONE;
@@ -501,14 +629,14 @@ impl EdgeDropShelf {
             let _ = RegisterClassW(&wc);
 
             let hwnd = CreateWindowExW(
-                WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+                WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED,
                 PCWSTR(class_w.as_ptr()),
                 PCWSTR::null(),
                 WS_POPUP,
                 0,
                 0,
-                20,
-                200,
+                28,
+                240,
                 None,
                 None,
                 hinst,
@@ -516,6 +644,7 @@ impl EdgeDropShelf {
             )
             .map_err(|e| format!("CreateWindowExW edge shelf: {e}"))?;
 
+            let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 220, LWA_ALPHA);
             apply_acrylic_glass(hwnd, theme.is_dark);
 
             let state = Rc::new(RefCell::new(ShelfState {
@@ -524,12 +653,21 @@ impl EdgeDropShelf {
                 rt: None,
                 theme,
                 dpi: GetDpiForWindow(hwnd).max(96) as f32,
+                visible: false,
                 expanded: false,
                 queue_mode: false,
                 anchor_y: 0,
                 monitor_right: 0,
                 monitor_top: 0,
                 monitor_bottom: 0,
+                anim: ShelfAnim::None,
+                anim_start: Instant::now(),
+                curr_w: SENSOR_W_DIP,
+                curr_h: SENSOR_H_DIP,
+                start_w: SENSOR_W_DIP,
+                start_h: SENSOR_H_DIP,
+                curr_alpha: 200,
+                start_alpha: 200,
                 on_event,
             }));
             SetWindowLongPtrW(
@@ -567,7 +705,7 @@ impl EdgeDropShelf {
             }
             self.hook = HHOOK::default();
             EDGE_ARMED.store(false, Ordering::Relaxed);
-            self.state.borrow_mut().hide();
+            self.state.borrow_mut().hide_now();
         }
     }
 
@@ -582,11 +720,8 @@ impl EdgeDropShelf {
     }
 
     pub fn disarm(&mut self) {
-        if !self.state.borrow().expanded {
-            self.state.borrow_mut().hide();
-        } else {
-            self.state.borrow_mut().hide();
-        }
+        // Grace period prevents WM_LBUTTONUP from hiding the shelf before OLE calls IDropTarget::Drop().
+        self.state.borrow().start_grace_timer();
     }
 }
 
@@ -615,14 +750,25 @@ unsafe extern "system" fn edge_wndproc(
         }
         return LRESULT(0);
     }
+    let ptr = windows::Win32::UI::WindowsAndMessaging::GetWindowLongPtrW(hwnd, GWLP_USERDATA)
+        as *const RefCell<ShelfState>;
+    if !ptr.is_null() && msg == WM_TIMER {
+        let cell = &*ptr;
+        if let Ok(mut s) = cell.try_borrow_mut() {
+            if wparam.0 == TIMER_DISARM_GRACE {
+                s.begin_hide_smooth();
+                return LRESULT(0);
+            } else if wparam.0 == TIMER_EDGE_ANIM {
+                s.tick_anim();
+                return LRESULT(0);
+            }
+        }
+    }
     if msg == WM_PAINT {
         let mut ps = PAINTSTRUCT::default();
         let _ = BeginPaint(hwnd, &mut ps);
         let _ = EndPaint(hwnd, &ps);
         let _ = ValidateRect(hwnd, None);
-        return LRESULT(0);
-    }
-    if msg == WM_DESTROY {
         return LRESULT(0);
     }
     DefWindowProcW(hwnd, msg, wparam, lparam)
@@ -727,7 +873,6 @@ fn read_file_contents_bytes(data: &IDataObject) -> Option<Vec<u8>> {
                     break;
                 }
                 all.extend_from_slice(&buf[..read as usize]);
-                // Safety guard: cap virtual stream at 100 MB.
                 if all.len() > 100 * 1024 * 1024 {
                     all.clear();
                     break;
@@ -798,21 +943,24 @@ fn utf16_nul_to_string(bytes: &[u8]) -> String {
     String::from_utf16_lossy(&u16s)
 }
 
-fn extract_new_clip(data: &IDataObject) -> Option<NewClip> {
+fn extract_drop_event(data: &IDataObject, queue: bool) -> Option<AppEvent> {
     // 1. Direct PNG stream (100% lossless byte-for-byte).
     if let Some(bytes) = read_hglobal_bytes(data, reg_fmt("PNG"), -1) {
         if let Ok((full_png, thumb_png, w, h)) = make_lossless_image_clip(&bytes) {
-            return Some(NewClip {
-                payload: NewClipPayload::Image {
-                    png_bytes: full_png,
-                    thumb_png_bytes: thumb_png,
-                    width: w,
-                    height: h,
+            return Some(AppEvent::EdgeDropCompleted {
+                clip: NewClip {
+                    payload: NewClipPayload::Image {
+                        png_bytes: full_png,
+                        thumb_png_bytes: thumb_png,
+                        width: w,
+                        height: h,
+                    },
+                    source_app: Some("Edge Drop".to_string()),
+                    source_title: Some(format!("{w}×{h}")),
+                    pinned: false,
+                    ocr_text: None,
                 },
-                source_app: Some("Edge Drop".to_string()),
-                source_title: Some(format!("{w}×{h}")),
-                pinned: false,
-                ocr_text: None,
+                queue,
             });
         }
     }
@@ -822,24 +970,27 @@ fn extract_new_clip(data: &IDataObject) -> Option<NewClip> {
         if let Some(dib) = read_hglobal_bytes(data, cf, -1) {
             if let Ok((rgba, w, h)) = decode_dib_to_rgba(&dib) {
                 if let Ok((full_png, thumb_png)) = make_image_pair_from_rgba(&rgba, w, h) {
-                    return Some(NewClip {
-                        payload: NewClipPayload::Image {
-                            png_bytes: full_png,
-                            thumb_png_bytes: thumb_png,
-                            width: w,
-                            height: h,
+                    return Some(AppEvent::EdgeDropCompleted {
+                        clip: NewClip {
+                            payload: NewClipPayload::Image {
+                                png_bytes: full_png,
+                                thumb_png_bytes: thumb_png,
+                                width: w,
+                                height: h,
+                            },
+                            source_app: Some("Edge Drop".to_string()),
+                            source_title: Some(format!("{w}×{h}")),
+                            pinned: false,
+                            ocr_text: None,
                         },
-                        source_app: Some("Edge Drop".to_string()),
-                        source_title: Some(format!("{w}×{h}")),
-                        pinned: false,
-                        ocr_text: None,
+                        queue,
                     });
                 }
             }
         }
     }
 
-    // 3. Explorer files (CF_HDROP): single image file -> lossless full-res Image clip!
+    // 3. Explorer files (CF_HDROP): single image file -> lossless full-res Image clip.
     if let Some(paths) = read_hdrop_paths(data) {
         if paths.len() == 1 && is_image_extension(&paths[0]) {
             if let Ok(file_bytes) = std::fs::read(&paths[0]) {
@@ -848,44 +999,53 @@ fn extract_new_clip(data: &IDataObject) -> Option<NewClip> {
                         .file_name()
                         .and_then(|s| s.to_str())
                         .map(|s| s.to_string());
-                    return Some(NewClip {
-                        payload: NewClipPayload::Image {
-                            png_bytes: full_png,
-                            thumb_png_bytes: thumb_png,
-                            width: w,
-                            height: h,
+                    return Some(AppEvent::EdgeDropCompleted {
+                        clip: NewClip {
+                            payload: NewClipPayload::Image {
+                                png_bytes: full_png,
+                                thumb_png_bytes: thumb_png,
+                                width: w,
+                                height: h,
+                            },
+                            source_app: Some("Edge Drop".to_string()),
+                            source_title: fname,
+                            pinned: false,
+                            ocr_text: None,
                         },
-                        source_app: Some("Edge Drop".to_string()),
-                        source_title: fname,
-                        pinned: false,
-                        ocr_text: None,
+                        queue,
                     });
                 }
             }
         }
-        return Some(NewClip {
-            payload: NewClipPayload::Files { paths },
-            source_app: Some("Edge Drop".to_string()),
-            source_title: None,
-            pinned: false,
-            ocr_text: None,
+        return Some(AppEvent::EdgeDropCompleted {
+            clip: NewClip {
+                payload: NewClipPayload::Files { paths },
+                source_app: Some("Edge Drop".to_string()),
+                source_title: None,
+                pinned: false,
+                ocr_text: None,
+            },
+            queue,
         });
     }
 
     // 4. Browser virtual FileContents stream (Chrome/Edge dragged images).
     if let Some(bytes) = read_file_contents_bytes(data) {
         if let Ok((full_png, thumb_png, w, h)) = make_lossless_image_clip(&bytes) {
-            return Some(NewClip {
-                payload: NewClipPayload::Image {
-                    png_bytes: full_png,
-                    thumb_png_bytes: thumb_png,
-                    width: w,
-                    height: h,
+            return Some(AppEvent::EdgeDropCompleted {
+                clip: NewClip {
+                    payload: NewClipPayload::Image {
+                        png_bytes: full_png,
+                        thumb_png_bytes: thumb_png,
+                        width: w,
+                        height: h,
+                    },
+                    source_app: Some("Edge Drop".to_string()),
+                    source_title: Some(format!("{w}×{h}")),
+                    pinned: false,
+                    ocr_text: None,
                 },
-                source_app: Some("Edge Drop".to_string()),
-                source_title: Some(format!("{w}×{h}")),
-                pinned: false,
-                ocr_text: None,
+                queue,
             });
         }
     }
@@ -899,19 +1059,29 @@ fn extract_new_clip(data: &IDataObject) -> Option<NewClip> {
     if let Some(html) = &html_opt {
         if let Some(img_bytes) = extract_data_uri_image_from_html(html) {
             if let Ok((full_png, thumb_png, w, h)) = make_lossless_image_clip(&img_bytes) {
-                return Some(NewClip {
-                    payload: NewClipPayload::Image {
-                        png_bytes: full_png,
-                        thumb_png_bytes: thumb_png,
-                        width: w,
-                        height: h,
+                return Some(AppEvent::EdgeDropCompleted {
+                    clip: NewClip {
+                        payload: NewClipPayload::Image {
+                            png_bytes: full_png,
+                            thumb_png_bytes: thumb_png,
+                            width: w,
+                            height: h,
+                        },
+                        source_app: Some("Edge Drop".to_string()),
+                        source_title: Some(format!("{w}×{h}")),
+                        pinned: false,
+                        ocr_text: None,
                     },
-                    source_app: Some("Edge Drop".to_string()),
-                    source_title: Some(format!("{w}×{h}")),
-                    pinned: false,
-                    ocr_text: None,
+                    queue,
                 });
             }
+        }
+        // 5b. Webpage <img src="https://...">: fetch exact full-res image asynchronously via WinHTTP!
+        if let Some(img_url) = extract_img_url_from_html(html) {
+            return Some(AppEvent::EdgeDropImageUrl {
+                url: img_url,
+                queue,
+            });
         }
     }
 
@@ -919,15 +1089,18 @@ fn extract_new_clip(data: &IDataObject) -> Option<NewClip> {
     if let Some(raw) = read_hglobal_bytes(data, reg_fmt("UniformResourceLocatorW"), -1) {
         let url = utf16_nul_to_string(&raw).trim().to_string();
         if !url.is_empty() {
-            return Some(NewClip {
-                payload: NewClipPayload::Text {
-                    text: url,
-                    html: html_opt,
+            return Some(AppEvent::EdgeDropCompleted {
+                clip: NewClip {
+                    payload: NewClipPayload::Text {
+                        text: url,
+                        html: html_opt,
+                    },
+                    source_app: Some("Edge Drop".to_string()),
+                    source_title: None,
+                    pinned: false,
+                    ocr_text: None,
                 },
-                source_app: Some("Edge Drop".to_string()),
-                source_title: None,
-                pinned: false,
-                ocr_text: None,
+                queue,
             });
         }
     }
@@ -936,20 +1109,156 @@ fn extract_new_clip(data: &IDataObject) -> Option<NewClip> {
     if let Some(raw) = read_hglobal_bytes(data, CF_UNICODETEXT.0, -1) {
         let text = utf16_nul_to_string(&raw);
         if !text.is_empty() {
-            return Some(NewClip {
-                payload: NewClipPayload::Text {
-                    text,
-                    html: html_opt,
+            return Some(AppEvent::EdgeDropCompleted {
+                clip: NewClip {
+                    payload: NewClipPayload::Text {
+                        text,
+                        html: html_opt,
+                    },
+                    source_app: Some("Edge Drop".to_string()),
+                    source_title: None,
+                    pinned: false,
+                    ocr_text: None,
                 },
-                source_app: Some("Edge Drop".to_string()),
-                source_title: None,
-                pinned: false,
-                ocr_text: None,
+                queue,
             });
         }
     }
 
     None
+}
+
+/// Extracts the first `<img ... src="http(s)://...">` URL from an HTML fragment.
+pub fn extract_img_url_from_html(html: &str) -> Option<String> {
+    let lower = html.to_ascii_lowercase();
+    let mut search_from = 0;
+    while let Some(rel) = lower[search_from..].find("<img") {
+        let tag_start = search_from + rel;
+        let tag_end = lower[tag_start..].find('>').map(|o| tag_start + o).unwrap_or(html.len());
+        let tag = &html[tag_start..tag_end];
+        let tag_l = &lower[tag_start..tag_end];
+        if let Some(src_pos) = tag_l.find("src=") {
+            let after = tag[src_pos + 4..].trim_start();
+            let url = if let Some(q) = after.chars().next().filter(|&c| c == '"' || c == '\'') {
+                let inner = &after[1..];
+                let end = inner.find(q).unwrap_or(inner.len());
+                &inner[..end]
+            } else {
+                let end = after.find(|c: char| c.is_whitespace() || c == '>').unwrap_or(after.len());
+                &after[..end]
+            };
+            let decoded = url.replace("&amp;", "&");
+            let dec_l = decoded.to_ascii_lowercase();
+            if dec_l.starts_with("https://") || dec_l.starts_with("http://") {
+                return Some(decoded);
+            }
+        }
+        search_from = tag_end.saturating_add(1);
+    }
+    None
+}
+
+/// Parses an HTTP(S) URL into (is_https, host, port, path_and_query).
+pub fn parse_http_url(url: &str) -> Option<(bool, String, u16, String)> {
+    let (is_https, rest) = if let Some(r) = url.strip_prefix("https://") {
+        (true, r)
+    } else if let Some(r) = url.strip_prefix("http://") {
+        (false, r)
+    } else {
+        return None;
+    };
+    let (authority, path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], rest[idx..].to_string()),
+        None => (rest, "/".to_string()),
+    };
+    let (host, port) = match authority.rfind(':') {
+        Some(idx) if !authority[idx + 1..].contains(']') => {
+            let p = authority[idx + 1..].parse::<u16>().ok()?;
+            (authority[..idx].to_string(), p)
+        }
+        _ => (authority.to_string(), if is_https { 443 } else { 80 }),
+    };
+    if host.is_empty() {
+        return None;
+    }
+    Some((is_https, host, port, path))
+}
+
+/// Downloads full-resolution image bytes natively via Windows WinHTTP (zero extra dependencies).
+pub fn download_image_bytes_winhttp(url: &str) -> Result<Vec<u8>, String> {
+    let (is_https, host, port, path) =
+        parse_http_url(url).ok_or_else(|| "unsupported image URL".to_string())?;
+    let ua: Vec<u16> = "MultiCopy/1.0\0".encode_utf16().collect();
+    let host_w: Vec<u16> = host.encode_utf16().chain(std::iter::once(0)).collect();
+    let verb_w: Vec<u16> = "GET\0".encode_utf16().collect();
+    let path_w: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+
+    unsafe {
+        let session = WinHttpOpen(
+            PCWSTR(ua.as_ptr()),
+            WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+            PCWSTR::null(),
+            PCWSTR::null(),
+            0,
+        );
+        if session.is_null() {
+            return Err("WinHttpOpen failed".to_string());
+        }
+        let _ = WinHttpSetTimeouts(session, 5000, 5000, 8000, 10000);
+
+        let connect = WinHttpConnect(session, PCWSTR(host_w.as_ptr()), port, 0);
+        if connect.is_null() {
+            let _ = WinHttpCloseHandle(session);
+            return Err("WinHttpConnect failed".to_string());
+        }
+
+        let flags = if is_https { WINHTTP_FLAG_SECURE } else { Default::default() };
+        let req = WinHttpOpenRequest(
+            connect,
+            PCWSTR(verb_w.as_ptr()),
+            PCWSTR(path_w.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            std::ptr::null(),
+            flags,
+        );
+        if req.is_null() {
+            let _ = WinHttpCloseHandle(connect);
+            let _ = WinHttpCloseHandle(session);
+            return Err("WinHttpOpenRequest failed".to_string());
+        }
+
+        let ok = WinHttpSendRequest(req, None, None, 0, 0, 0).is_ok()
+            && WinHttpReceiveResponse(req, std::ptr::null_mut()).is_ok();
+        let mut out = Vec::new();
+        if ok {
+            let mut buf = [0u8; 32768];
+            loop {
+                let mut read = 0u32;
+                if WinHttpReadData(req, buf.as_mut_ptr() as *mut _, buf.len() as u32, &mut read)
+                    .is_err()
+                    || read == 0
+                {
+                    break;
+                }
+                out.extend_from_slice(&buf[..read as usize]);
+                if out.len() > 50 * 1024 * 1024 {
+                    out.clear();
+                    break;
+                }
+            }
+        }
+
+        let _ = WinHttpCloseHandle(req);
+        let _ = WinHttpCloseHandle(connect);
+        let _ = WinHttpCloseHandle(session);
+
+        if out.is_empty() {
+            Err("empty HTTP response".to_string())
+        } else {
+            Ok(out)
+        }
+    }
 }
 
 /// Extracts and decodes the first `data:image/...;base64,...` URI from an HTML fragment.
@@ -1009,21 +1318,31 @@ mod tests {
 
     #[test]
     fn edge_and_snap_guards() {
-        assert!(is_near_right_edge(1910, 1920, 26));
-        assert!(is_near_right_edge(1920, 1920, 26));
-        assert!(!is_near_right_edge(1850, 1920, 26));
+        assert!(is_near_right_edge(1890, 1920, 42));
+        assert!(is_near_right_edge(1920, 1920, 42));
+        assert!(!is_near_right_edge(1850, 1920, 42));
 
         assert!(!window_rect_moved((0, 0, 800, 600), (1, 0, 800, 600)));
         assert!(window_rect_moved((0, 0, 800, 600), (12, 0, 812, 600)));
-        assert!(drag_dist_ok(100, 100, 130, 100));
+        assert!(drag_dist_ok(100, 100, 125, 100));
         assert!(!drag_dist_ok(100, 100, 105, 105));
     }
 
     #[test]
-    fn html_data_uri_base64_decode() {
+    fn html_data_uri_and_img_url_parsing() {
         let html = r#"<html><body><img src="data:image/png;base64,iVBORw0K" alt="x"></body></html>"#;
         let bytes = extract_data_uri_image_from_html(html).expect("decode data uri");
         assert_eq!(&bytes[..4], b"\x89PNG");
         assert_eq!(decode_base64("SGVsbG8=").unwrap(), b"Hello");
+
+        let img_html = r#"<img alt="pic" src="https://cdn.example.com/a.jpg?w=1200&amp;q=90">"#;
+        assert_eq!(
+            extract_img_url_from_html(img_html).as_deref(),
+            Some("https://cdn.example.com/a.jpg?w=1200&q=90")
+        );
+        assert_eq!(
+            parse_http_url("https://cdn.example.com:8443/a.png?x=1"),
+            Some((true, "cdn.example.com".into(), 8443, "/a.png?x=1".into()))
+        );
     }
 }
