@@ -2,10 +2,11 @@ use crate::model::{compact_whitespace, AppEvent, ClipItem, ClipKind, Tab};
 use crate::theme::{rgba, with_alpha, Theme};
 use crate::transform::TextTransform;
 use crate::ui::d2d::{
-    apply_acrylic_glass, draw_bitmap_rounded, draw_line, draw_text, fill_circle, fill_glass_surface,
-    fill_round_rect, icon_check, icon_close, icon_folder, icon_image, icon_layers, icon_pin,
-    icon_plus, icon_search, icon_snip, icon_tag, rect, rrect, stroke_round_rect,
-    stroke_specular_round_rect, D2dContext, ThumbCache, MAX_THUMB_CACHE,
+    apply_acrylic_glass, create_frosted_noise_brush, draw_bitmap_rounded, draw_glass_divider,
+    draw_glass_lens, draw_line, draw_liquid_glass_panel, draw_text, fill_circle, fill_round_rect,
+    icon_check, icon_close, icon_folder, icon_image, icon_layers, icon_pin, icon_plus,
+    icon_search, icon_snip, icon_tag, rect, rrect, stroke_round_rect, D2dContext, ThumbCache,
+    MAX_THUMB_CACHE,
 };
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -14,7 +15,7 @@ use windows::core::PCWSTR;
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D_RECT_F, D2D_SIZE_U};
 use windows::Win32::Graphics::Direct2D::{
-    ID2D1HwndRenderTarget, ID2D1RenderTarget, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+    ID2D1BitmapBrush, ID2D1HwndRenderTarget, ID2D1RenderTarget, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
     D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
 };
 use windows::Win32::Graphics::Gdi::{
@@ -24,8 +25,8 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, ReleaseCapture, SetCapture, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_ESCAPE,
-    VK_RETURN, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
+    GetKeyState, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_BACK,
+    VK_CONTROL, VK_DELETE, VK_DOWN, VK_ESCAPE, VK_RETURN, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, GetCursorPos,
@@ -43,6 +44,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_POPUP,
 };
 
+const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
 const PALETTE_CLASS: &str = "MultiCopyPaletteWindow";
 const TIMER_ANIM: usize = 42;
 
@@ -142,6 +144,9 @@ pub struct PaletteWindow {
     hwnd: HWND,
     d2d: Rc<D2dContext>,
     rt: Option<ID2D1HwndRenderTarget>,
+    noise_brush: Option<ID2D1BitmapBrush>,
+    cursor_pos: Option<(f32, f32)>,
+    tracking_leave: bool,
     thumbs: ThumbCache,
     thumbs_dir: PathBuf,
     theme: Theme,
@@ -221,6 +226,9 @@ impl PaletteWindow {
                 hwnd: HWND::default(),
                 d2d,
                 rt: None,
+                noise_brush: None,
+                cursor_pos: None,
+                tracking_leave: false,
                 thumbs: ThumbCache::new(MAX_THUMB_CACHE),
                 thumbs_dir,
                 theme,
@@ -363,8 +371,12 @@ impl PaletteWindow {
 
     pub fn set_theme(&mut self, theme: Theme) {
         self.theme = theme;
+        self.noise_brush = None;
         apply_acrylic_glass(self.hwnd, theme.is_dark);
         if self.visible {
+            if let Some(rt) = &self.rt {
+                self.noise_brush = create_frosted_noise_brush(rt, self.theme.noise_opacity);
+            }
             self.render();
         }
     }
@@ -563,6 +575,9 @@ impl PaletteWindow {
         self.pasted_flash = None;
         self.row_drag = None;
         self.stop_anim();
+        self.noise_brush = None;
+        self.cursor_pos = None;
+        self.tracking_leave = false;
         self.rt = None;
         self.thumbs.clear();
         self.items.clear();
@@ -588,6 +603,9 @@ impl PaletteWindow {
             .d2d
             .create_hwnd_target(self.hwnd, w_px, h_px, self.dpi)
             .ok();
+        if let Some(rt) = &self.rt {
+            self.noise_brush = create_frosted_noise_brush(rt, self.theme.noise_opacity);
+        }
     }
 
     fn ensure_selected_visible(&mut self) {
@@ -903,15 +921,14 @@ impl PaletteWindow {
                 a: 0.0,
             }));
 
-            // 3-stop translucent Liquid Glass optical sheen + crystal top-specular rim
+            // 7-pass optical Liquid Glass body over native Windows 11 DWM Acrylic blur
             let outer = rrect(0.5, 0.5, w - 0.5, h - 0.5, 13.0);
-            fill_glass_surface(&base, outer, t.glass_top, t.glass_mid, t.glass_bot);
-            stroke_specular_round_rect(
+            draw_liquid_glass_panel(
                 &base,
                 outer,
-                t.specular_outer_top,
-                t.specular_outer_bot,
-                1.0,
+                &t,
+                self.noise_brush.as_ref(),
+                self.cursor_pos,
             );
 
             // ---- Top Drag Handle Pill ----
@@ -932,6 +949,12 @@ impl PaletteWindow {
             let (pin_r, img_r, snip_r, top_r, close_r) = self.header_btn_rects();
             let input_l = 42.0;
             let input_r = pin_r.left - 8.0;
+
+            // Subtle frosted search capsule when focused or typing
+            if self.is_focused || !self.search.is_empty() || self.creating_category {
+                let s_rr = rrect(10.0, HEADER_TOP + 6.0, pin_r.left - 6.0, HEADER_BOT - 6.0, 9.0);
+                draw_glass_lens(&base, s_rr, &t, Some(with_alpha(t.badge_bg, 0.05)), false);
+            }
 
             if self.creating_category {
                 if self.new_cat_input.is_empty() {
@@ -1007,24 +1030,17 @@ impl PaletteWindow {
             let pin_hov = self.hover == Some(HoverAction::FilterSaved);
             if pin_active || pin_hov {
                 let rr = rrect(pin_r.left, pin_r.top, pin_r.right, pin_r.bottom, 7.0);
-                fill_round_rect(
+                draw_glass_lens(
                     &base,
                     rr,
-                    if pin_active {
+                    &t,
+                    Some(if pin_active {
                         with_alpha(t.pin_color, 0.22)
                     } else {
                         t.row_hover
-                    },
+                    }),
+                    pin_active,
                 );
-                if pin_active {
-                    stroke_specular_round_rect(
-                        &base,
-                        rr,
-                        t.specular_ctrl_top,
-                        t.specular_ctrl_bot,
-                        0.75,
-                    );
-                }
             }
             icon_pin(
                 &base,
@@ -1045,20 +1061,13 @@ impl PaletteWindow {
             let img_hov = self.hover == Some(HoverAction::FilterImages);
             if img_active || img_hov {
                 let rr = rrect(img_r.left, img_r.top, img_r.right, img_r.bottom, 7.0);
-                fill_round_rect(
+                draw_glass_lens(
                     &base,
                     rr,
-                    if img_active { t.accent_soft } else { t.row_hover },
+                    &t,
+                    Some(if img_active { t.accent_soft } else { t.row_hover }),
+                    img_active,
                 );
-                if img_active {
-                    stroke_specular_round_rect(
-                        &base,
-                        rr,
-                        t.specular_ctrl_top,
-                        t.specular_ctrl_bot,
-                        0.75,
-                    );
-                }
             }
             icon_image(
                 &base,
@@ -1076,14 +1085,7 @@ impl PaletteWindow {
             let snip_hov = self.hover == Some(HoverAction::SnipBtn);
             if snip_hov {
                 let rr = rrect(snip_r.left, snip_r.top, snip_r.right, snip_r.bottom, 7.0);
-                fill_round_rect(&base, rr, t.accent_soft);
-                stroke_specular_round_rect(
-                    &base,
-                    rr,
-                    t.specular_ctrl_top,
-                    t.specular_ctrl_bot,
-                    0.75,
-                );
+                draw_glass_lens(&base, rr, &t, Some(t.accent_soft), true);
             }
             icon_snip(
                 &base,
@@ -1096,24 +1098,17 @@ impl PaletteWindow {
             let top_hov = self.hover == Some(HoverAction::AlwaysOnTopBtn);
             if self.always_on_top || top_hov {
                 let rr = rrect(top_r.left, top_r.top, top_r.right, top_r.bottom, 7.0);
-                fill_round_rect(
+                draw_glass_lens(
                     &base,
                     rr,
-                    if self.always_on_top {
+                    &t,
+                    Some(if self.always_on_top {
                         t.accent_soft
                     } else {
                         t.row_hover
-                    },
+                    }),
+                    self.always_on_top,
                 );
-                if self.always_on_top {
-                    stroke_specular_round_rect(
-                        &base,
-                        rr,
-                        t.specular_ctrl_top,
-                        t.specular_ctrl_bot,
-                        0.75,
-                    );
-                }
             }
             icon_layers(
                 &base,
@@ -1171,23 +1166,14 @@ impl PaletteWindow {
                     == Some(idx);
                 let rr = rrect(r.left, r.top, r.right, r.bottom, 11.0);
                 if is_drop {
-                    fill_round_rect(&base, rr, with_alpha(t.accent, 0.36));
-                    stroke_round_rect(&base, rr, t.accent_fg, 1.35);
+                    draw_glass_lens(&base, rr, &t, Some(with_alpha(t.accent, 0.36)), true);
+                    stroke_round_rect(&base, rr, t.accent_fg, 1.3);
                 } else if is_active {
-                    fill_round_rect(&base, rr, t.accent_soft);
-                    stroke_specular_round_rect(
-                        &base,
-                        rr,
-                        t.specular_ctrl_top,
-                        t.specular_ctrl_bot,
-                        0.75,
-                    );
+                    draw_glass_lens(&base, rr, &t, Some(t.accent_soft), true);
                 } else if is_hov {
-                    fill_round_rect(&base, rr, t.row_hover);
-                    stroke_round_rect(&base, rr, t.border_hairline, 0.75);
+                    draw_glass_lens(&base, rr, &t, Some(t.row_hover), false);
                 } else {
-                    fill_round_rect(&base, rr, t.badge_bg);
-                    stroke_round_rect(&base, rr, with_alpha(t.border_hairline, 0.07), 0.75);
+                    draw_glass_lens(&base, rr, &t, None, false);
                 }
                 draw_text(
                     &base,
@@ -1207,12 +1193,13 @@ impl PaletteWindow {
             let add_hov =
                 self.hover == Some(HoverAction::AddCategoryBtn) || self.creating_category;
             let add_rr = rrect(add_r.left, add_r.top, add_r.right, add_r.bottom, 11.0);
-            fill_round_rect(
+            draw_glass_lens(
                 &base,
                 add_rr,
-                if add_hov { t.accent_soft } else { t.badge_bg },
+                &t,
+                if add_hov { Some(t.accent_soft) } else { None },
+                add_hov,
             );
-            stroke_round_rect(&base, add_rr, t.border_hairline, 0.75);
             icon_plus(
                 &base,
                 stroke,
@@ -1221,7 +1208,7 @@ impl PaletteWindow {
                 if add_hov { t.accent_fg } else { t.text_muted },
             );
 
-            draw_line(&base, 12.0, LIST_TOP, w - 12.0, LIST_TOP, t.divider_subtle, 1.0);
+            draw_glass_divider(&base, 12.0, w - 12.0, LIST_TOP, t.divider_subtle);
 
             // ---- Clip List ----
             rt.PushAxisAlignedClip(
@@ -1252,14 +1239,7 @@ impl PaletteWindow {
                         sel_y + self.visual_sel_h,
                         9.0,
                     );
-                    fill_round_rect(&base, sel_rr, t.row_selected);
-                    stroke_specular_round_rect(
-                        &base,
-                        sel_rr,
-                        t.specular_ctrl_top,
-                        t.specular_ctrl_bot,
-                        0.85,
-                    );
+                    draw_glass_lens(&base, sel_rr, &t, Some(t.row_selected), true);
                 }
 
                 let mut ry = LIST_TOP + LIST_PAD_Y - self.scroll_y;
@@ -1491,8 +1471,7 @@ impl PaletteWindow {
                             let pt = ry + (rh - 19.0) * 0.5;
                             let pb = pt + 19.0;
                             let c_rr = rrect(pl, pt, pr, pb, 9.5);
-                            fill_round_rect(&base, c_rr, t.badge_bg);
-                            stroke_round_rect(&base, c_rr, t.border_hairline, 0.7);
+                            draw_glass_lens(&base, c_rr, &t, None, false);
                             draw_text(&base, cname, &self.d2d.fmt_badge, c_rr.rect, t.text_muted);
                         }
                     }
@@ -1620,7 +1599,7 @@ impl PaletteWindow {
 
             // ---- Contextual Queue Strip ----
             if self.counts.3 > 0 {
-                draw_line(&base, 12.0, lb, w - 12.0, lb, t.divider_subtle, 1.0);
+                draw_glass_divider(&base, 12.0, w - 12.0, lb, t.divider_subtle);
                 draw_text(
                     &base,
                     &format!("Queue ({})", self.counts.3),
@@ -1631,21 +1610,16 @@ impl PaletteWindow {
                 let (paste_r, clear_r) = self.footer_btn_rects();
                 let paste_hov = self.hover == Some(HoverAction::PasteAllBtn);
                 let paste_rr = rrect(paste_r.left, paste_r.top, paste_r.right, paste_r.bottom, 7.0);
-                fill_round_rect(
+                draw_glass_lens(
                     &base,
                     paste_rr,
-                    if paste_hov {
+                    &t,
+                    Some(if paste_hov {
                         t.accent
                     } else {
-                        with_alpha(t.accent, 0.90)
-                    },
-                );
-                stroke_specular_round_rect(
-                    &base,
-                    paste_rr,
-                    rgba(255, 255, 255, 0.34),
-                    rgba(0, 0, 0, 0.14),
-                    0.75,
+                        with_alpha(t.accent, 0.82)
+                    }),
+                    true,
                 );
                 draw_text(&base, "Paste All", &self.d2d.fmt_badge, paste_r, t.accent_text);
 
@@ -2419,6 +2393,19 @@ unsafe extern "system" fn palette_wndproc(
             }
             WM_MOUSEMOVE => {
                 let (x, y) = mouse_dip(lparam, this.dpi);
+                if !this.tracking_leave {
+                    let mut tme = TRACKMOUSEEVENT {
+                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: hwnd,
+                        dwHoverTime: 0,
+                    };
+                    if TrackMouseEvent(&mut tme).is_ok() {
+                        this.tracking_leave = true;
+                    }
+                }
+                this.cursor_pos = Some((x, y));
+
                 if let Some(mut drag) = this.row_drag.take() {
                     let dx = x - drag.start_x;
                     let dy = y - drag.start_y;
@@ -2464,6 +2451,16 @@ unsafe extern "system" fn palette_wndproc(
                             this.start_anim();
                         }
                     }
+                }
+                // Re-render smoothly so interactive specular shimmer tracks the pointer on glass.
+                this.render();
+                return LRESULT(0);
+            }
+            WM_MOUSELEAVE_MSG => {
+                this.tracking_leave = false;
+                this.cursor_pos = None;
+                this.hover = None;
+                if this.visible {
                     this.render();
                 }
                 return LRESULT(0);
@@ -2580,6 +2577,7 @@ unsafe extern "system" fn palette_wndproc(
             }
             WM_DESTROY => {
                 this.stop_anim();
+                this.noise_brush = None;
                 this.rt = None;
                 this.thumbs.clear();
                 return LRESULT(0);

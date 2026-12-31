@@ -3,8 +3,8 @@ use crate::clipboard::decode_dib_to_rgba;
 use crate::model::{AppEvent, NewClip, NewClipPayload};
 use crate::theme::{with_alpha, Theme};
 use crate::ui::d2d::{
-    apply_acrylic_glass, draw_line_styled, draw_text, fill_glass_surface, fill_round_rect, rect,
-    rrect, stroke_specular_round_rect, D2dContext,
+    apply_acrylic_glass, create_frosted_noise_brush, draw_line_styled, draw_liquid_glass_panel,
+    draw_text, fill_round_rect, rect, rrect, stroke_specular_round_rect, D2dContext,
 };
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -16,7 +16,7 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D_SIZE_U};
 use windows::Win32::Graphics::Direct2D::{
-    ID2D1HwndRenderTarget, ID2D1RenderTarget, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+    ID2D1BitmapBrush, ID2D1HwndRenderTarget, ID2D1RenderTarget, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
 };
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, EndPaint, GetMonitorInfoW, MonitorFromPoint, ValidateRect, MONITORINFO,
@@ -208,6 +208,7 @@ struct ShelfState {
     hwnd: HWND,
     d2d: Option<Rc<D2dContext>>,
     rt: Option<ID2D1HwndRenderTarget>,
+    noise_brush: Option<ID2D1BitmapBrush>,
     theme: Theme,
     dpi: f32,
     visible: bool,
@@ -370,6 +371,7 @@ impl ShelfState {
         self.visible = false;
         self.expanded = false;
         self.queue_mode = false;
+        self.noise_brush = None;
         self.rt = None;
         self.d2d = None;
         unsafe {
@@ -426,6 +428,9 @@ impl ShelfState {
         self.rt = d2d
             .create_hwnd_target(self.hwnd, w_px, h_px, self.dpi)
             .ok();
+        if let Some(rt) = &self.rt {
+            self.noise_brush = create_frosted_noise_brush(rt, self.theme.noise_opacity);
+        }
     }
 
     fn render(&mut self, w: f32, h: f32) {
@@ -458,22 +463,22 @@ impl ShelfState {
             } else {
                 // Extend slightly off right edge so left corners are silky rounded, right edge sits flush.
                 let outer = rrect(0.5, 0.5, w + 12.0, h - 0.5, 16.0);
-                fill_glass_surface(&base, outer, t.glass_top, t.glass_mid, t.glass_bot);
+                draw_liquid_glass_panel(&base, outer, &t, self.noise_brush.as_ref(), None);
                 if self.queue_mode {
-                    fill_round_rect(&base, outer, with_alpha(t.pin_color, 0.16));
+                    fill_round_rect(&base, outer, with_alpha(t.pin_color, 0.14));
                     stroke_specular_round_rect(
                         &base,
                         outer,
-                        with_alpha(t.pin_color, 0.78),
-                        with_alpha(t.pin_color, 0.22),
+                        with_alpha(t.pin_color, 0.85),
+                        with_alpha(t.pin_color, 0.25),
                         1.4,
                     );
                 } else {
-                    fill_round_rect(&base, outer, with_alpha(t.accent, 0.14));
+                    fill_round_rect(&base, outer, with_alpha(t.accent, 0.12));
                     stroke_specular_round_rect(
                         &base,
                         outer,
-                        with_alpha(t.accent_fg, 0.80),
+                        with_alpha(t.accent_fg, 0.86),
                         t.specular_outer_bot,
                         1.4,
                     );
@@ -659,6 +664,7 @@ impl EdgeDropShelf {
                 hwnd,
                 d2d: None,
                 rt: None,
+                noise_brush: None,
                 theme,
                 dpi: GetDpiForWindow(hwnd).max(96) as f32,
                 visible: false,
@@ -720,6 +726,7 @@ impl EdgeDropShelf {
     pub fn set_theme(&mut self, theme: Theme) {
         let mut s = self.state.borrow_mut();
         s.theme = theme;
+        s.noise_brush = None;
         apply_acrylic_glass(s.hwnd, theme.is_dark);
     }
 

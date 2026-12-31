@@ -1,14 +1,14 @@
 use crate::theme::Theme;
 use crate::ui::d2d::{
-    apply_acrylic_glass, draw_text, fill_glass_surface, fill_round_rect, rect, rrect,
-    stroke_specular_round_rect, D2dContext,
+    apply_acrylic_glass, create_frosted_noise_brush, draw_glass_lens, draw_liquid_glass_panel,
+    draw_text, rect, rrect, D2dContext,
 };
 use std::rc::Rc;
 use std::time::Instant;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F;
-use windows::Win32::Graphics::Direct2D::{ID2D1HwndRenderTarget, ID2D1RenderTarget};
+use windows::Win32::Graphics::Direct2D::{ID2D1BitmapBrush, ID2D1HwndRenderTarget, ID2D1RenderTarget};
 use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, ValidateRect, PAINTSTRUCT};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
@@ -43,6 +43,7 @@ pub struct ToastWindow {
     hwnd: HWND,
     d2d: Rc<D2dContext>,
     rt: Option<ID2D1HwndRenderTarget>,
+    noise_brush: Option<ID2D1BitmapBrush>,
     theme: Theme,
     message: String,
     accent_tag: Option<String>,
@@ -72,6 +73,7 @@ impl ToastWindow {
                 hwnd: HWND::default(),
                 d2d,
                 rt: None,
+                noise_brush: None,
                 theme,
                 message: String::new(),
                 accent_tag: None,
@@ -110,6 +112,7 @@ impl ToastWindow {
 
     pub fn set_theme(&mut self, theme: Theme) {
         self.theme = theme;
+        self.noise_brush = None;
         apply_acrylic_glass(self.hwnd, theme.is_dark);
     }
 
@@ -170,6 +173,7 @@ impl ToastWindow {
 
     pub fn hide(&mut self) {
         self.phase = ToastPhase::Hidden;
+        self.noise_brush = None;
         self.rt = None;
         unsafe {
             let _ = KillTimer(self.hwnd, TIMER_HIDE);
@@ -259,6 +263,9 @@ impl ToastWindow {
             .d2d
             .create_hwnd_target(self.hwnd, w_px, h_px, self.dpi)
             .ok();
+        if let Some(rt) = &self.rt {
+            self.noise_brush = create_frosted_noise_brush(rt, self.theme.noise_opacity);
+        }
     }
 
     fn render(&mut self) {
@@ -279,20 +286,13 @@ impl ToastWindow {
             }));
 
             let outer = rrect(0.5, 0.5, w - 0.5, h - 0.5, 11.0);
-            fill_glass_surface(&base, outer, t.glass_top, t.glass_mid, t.glass_bot);
-            stroke_specular_round_rect(
-                &base,
-                outer,
-                t.specular_outer_top,
-                t.specular_outer_bot,
-                1.0,
-            );
+            draw_liquid_glass_panel(&base, outer, t, self.noise_brush.as_ref(), None);
 
             let mut x = 12.0;
             if let Some(tag) = &self.accent_tag {
                 let tw = self.d2d.measure_text_width(tag, &self.d2d.fmt_badge) + 14.0;
                 let pill = rrect(x, 8.0, x + tw, h - 8.0, 6.0);
-                fill_round_rect(&base, pill, t.accent_soft);
+                draw_glass_lens(&base, pill, t, Some(t.accent_soft), true);
                 draw_text(
                     &base,
                     tag,
@@ -350,6 +350,7 @@ unsafe extern "system" fn toast_wndproc(
                 return LRESULT(0);
             }
             WM_DESTROY => {
+                this.noise_brush = None;
                 this.rt = None;
                 return LRESULT(0);
             }

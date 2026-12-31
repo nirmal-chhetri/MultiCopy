@@ -2,9 +2,9 @@ use crate::capture::{decode_png_to_rgba, rgba_to_bgra};
 use crate::model::{AppEvent, ClipItem, ClipKind};
 use crate::theme::{rgba, with_alpha, Theme};
 use crate::ui::d2d::{
-    apply_acrylic_glass, draw_bitmap_rounded, draw_line, draw_text, fill_glass_surface,
-    fill_round_rect, icon_close, icon_edit, rect, rrect, stroke_round_rect,
-    stroke_specular_round_rect, D2dContext,
+    apply_acrylic_glass, create_frosted_noise_brush, draw_bitmap_rounded, draw_glass_divider,
+    draw_glass_lens, draw_liquid_glass_panel, draw_text, fill_round_rect, icon_close,
+    icon_edit, rect, rrect, stroke_round_rect, D2dContext,
 };
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -14,8 +14,9 @@ use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_RECT_F, D2D_SIZE_U,
 };
 use windows::Win32::Graphics::Direct2D::{
-    ID2D1Bitmap, ID2D1HwndRenderTarget, ID2D1RenderTarget, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BITMAP_PROPERTIES,
+    ID2D1Bitmap, ID2D1BitmapBrush, ID2D1HwndRenderTarget, ID2D1RenderTarget,
+    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+    D2D1_BITMAP_PROPERTIES,
 };
 use windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_METRICS;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
@@ -28,7 +29,8 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, SetFocus, VK_CONTROL, VK_ESCAPE, VK_RETURN,
+    GetKeyState, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_CONTROL, VK_ESCAPE,
+    VK_RETURN,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallWindowProcW, CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowLongPtrW,
@@ -48,6 +50,7 @@ const PEEK_HEADER_H: f32 = 44.0;
 const PEEK_FOOTER_H: f32 = 46.0;
 const WM_PEEK_SAVE: u32 = WM_USER + 11;
 const WM_PEEK_CANCEL: u32 = WM_USER + 12;
+const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
 
 static mut ORIG_EDIT_PROC: WNDPROC = None;
 
@@ -77,6 +80,9 @@ pub struct PeekWindow {
     edit_bg_brush: HBRUSH,
     d2d: Rc<D2dContext>,
     rt: Option<ID2D1HwndRenderTarget>,
+    noise_brush: Option<ID2D1BitmapBrush>,
+    cursor_pos: Option<(f32, f32)>,
+    tracking_leave: bool,
     preview_bitmap: Option<(i64, ID2D1Bitmap, u32, u32)>,
     blobs_dir: PathBuf,
     theme: Theme,
@@ -123,6 +129,9 @@ impl PeekWindow {
                 edit_bg_brush: bg_brush,
                 d2d,
                 rt: None,
+                noise_brush: None,
+                cursor_pos: None,
+                tracking_leave: false,
                 preview_bitmap: None,
                 blobs_dir,
                 theme,
@@ -191,6 +200,7 @@ impl PeekWindow {
 
     pub fn set_theme(&mut self, theme: Theme) {
         self.theme = theme;
+        self.noise_brush = None;
         unsafe {
             if !self.edit_bg_brush.is_invalid() {
                 let _ = DeleteObject(self.edit_bg_brush);
@@ -199,6 +209,9 @@ impl PeekWindow {
         }
         apply_acrylic_glass(self.hwnd, theme.is_dark);
         if self.visible {
+            if let Some(rt) = &self.rt {
+                self.noise_brush = create_frosted_noise_brush(rt, self.theme.noise_opacity);
+            }
             self.render();
         }
     }
@@ -378,6 +391,9 @@ impl PeekWindow {
         self.visible = false;
         self.mode = None;
         self.preview_bitmap = None;
+        self.noise_brush = None;
+        self.cursor_pos = None;
+        self.tracking_leave = false;
         self.rt = None;
         self.hover = None;
         unsafe {
@@ -404,6 +420,9 @@ impl PeekWindow {
             .d2d
             .create_hwnd_target(self.hwnd, w_px, h_px, self.dpi)
             .ok();
+        if let Some(rt) = &self.rt {
+            self.noise_brush = create_frosted_noise_brush(rt, self.theme.noise_opacity);
+        }
     }
 
     fn ensure_preview_bitmap(&mut self, item: &ClipItem) {
@@ -617,13 +636,12 @@ impl PeekWindow {
             }));
 
             let outer = rrect(0.5, 0.5, w - 0.5, h - 0.5, 13.0);
-            fill_glass_surface(&base, outer, t.glass_top, t.glass_mid, t.glass_bot);
-            stroke_specular_round_rect(
+            draw_liquid_glass_panel(
                 &base,
                 outer,
-                t.specular_outer_top,
-                t.specular_outer_bot,
-                1.0,
+                &t,
+                self.noise_brush.as_ref(),
+                self.cursor_pos,
             );
 
             // Header title
@@ -693,7 +711,7 @@ impl PeekWindow {
                 if close_hov { t.danger_color } else { t.text_muted },
             );
 
-            draw_line(&base, 12.0, PEEK_HEADER_H, w - 12.0, PEEK_HEADER_H, t.divider_subtle, 1.0);
+            draw_glass_divider(&base, 12.0, w - 12.0, PEEK_HEADER_H, t.divider_subtle);
 
             // Body
             let body_top = PEEK_HEADER_H + 10.0;
@@ -773,7 +791,7 @@ impl PeekWindow {
                         }
                         if has_ocr {
                             let ocr_top = body_top + img_area_h + 10.0;
-                            draw_line(&base, 14.0, ocr_top - 4.0, w - 14.0, ocr_top - 4.0, t.divider_subtle, 1.0);
+                            draw_glass_divider(&base, 14.0, w - 14.0, ocr_top - 4.0, t.divider_subtle);
                             let ocr_txt = item.ocr_text.as_deref().unwrap_or("");
                             let wide: Vec<u16> = ocr_txt.encode_utf16().collect();
                             if let Ok(layout) = self.d2d.dwrite.CreateTextLayout(
@@ -842,39 +860,31 @@ impl PeekWindow {
             }
 
             // Footer
-            draw_line(
-                &base,
-                12.0,
-                h - PEEK_FOOTER_H,
-                w - 12.0,
-                h - PEEK_FOOTER_H,
-                t.divider_subtle,
-                1.0,
-            );
+            draw_glass_divider(&base, 12.0, w - 12.0, h - PEEK_FOOTER_H, t.divider_subtle);
             for (hit, label, r, primary) in self.footer_buttons() {
                 let hov = self.hover == Some(hit);
                 let rr = rrect(r.left, r.top, r.right, r.bottom, 7.0);
                 if primary {
-                    fill_round_rect(
+                    draw_glass_lens(
                         &base,
                         rr,
-                        if hov { t.accent } else { with_alpha(t.accent, 0.90) },
-                    );
-                    stroke_specular_round_rect(
-                        &base,
-                        rr,
-                        rgba(255, 255, 255, 0.34),
-                        rgba(0, 0, 0, 0.14),
-                        0.75,
+                        &t,
+                        Some(if hov {
+                            t.accent
+                        } else {
+                            with_alpha(t.accent, 0.82)
+                        }),
+                        true,
                     );
                     draw_text(&base, label, &self.d2d.fmt_badge, r, t.accent_text);
                 } else {
-                    fill_round_rect(
+                    draw_glass_lens(
                         &base,
                         rr,
-                        if hov { t.row_hover } else { t.badge_bg },
+                        &t,
+                        if hov { Some(t.row_hover) } else { None },
+                        hov,
                     );
-                    stroke_round_rect(&base, rr, t.border_hairline, 0.75);
                     if hit == PeekHit::Edit {
                         icon_edit(&base, stroke, r.left + 15.0, (r.top + r.bottom) * 0.5, t.text_secondary);
                         draw_text(
@@ -1010,9 +1020,27 @@ unsafe extern "system" fn peek_wndproc(
             }
             WM_MOUSEMOVE => {
                 let (x, y) = mouse_dip(lparam, this.dpi);
-                let hit = this.hit_test(x, y);
-                if hit != this.hover {
-                    this.hover = hit;
+                if !this.tracking_leave {
+                    let mut tme = TRACKMOUSEEVENT {
+                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: hwnd,
+                        dwHoverTime: 0,
+                    };
+                    if TrackMouseEvent(&mut tme).is_ok() {
+                        this.tracking_leave = true;
+                    }
+                }
+                this.cursor_pos = Some((x, y));
+                this.hover = this.hit_test(x, y);
+                this.render();
+                return LRESULT(0);
+            }
+            WM_MOUSELEAVE_MSG => {
+                this.tracking_leave = false;
+                this.cursor_pos = None;
+                this.hover = None;
+                if this.visible {
                     this.render();
                 }
                 return LRESULT(0);
@@ -1049,6 +1077,7 @@ unsafe extern "system" fn peek_wndproc(
                 return LRESULT(0);
             }
             WM_DESTROY => {
+                this.noise_brush = None;
                 this.rt = None;
                 this.preview_bitmap = None;
                 return LRESULT(0);
