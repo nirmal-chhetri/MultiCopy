@@ -9,9 +9,13 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/nirmal-chhetri/MultiCopy/releases/latest">
-    <strong>Download MultiCopy for Windows 11 (Latest Release)</strong>
+  <a href="https://multicopy.nirmal-chhetri000.workers.dev/download">
+    <strong>One-Click Download (Windows 11 Installer)</strong>
   </a>
+  &nbsp;·&nbsp;
+  <a href="https://multicopy.nirmal-chhetri000.workers.dev">Download Page</a>
+  &nbsp;·&nbsp;
+  <a href="https://github.com/nirmal-chhetri/MultiCopy/releases/latest">GitHub Releases</a>
 </p>
 
 <p align="center">
