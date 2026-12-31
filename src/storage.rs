@@ -76,6 +76,7 @@ impl Storage {
                 CREATE INDEX IF NOT EXISTS idx_clips_updated_at ON clips(updated_at DESC);
                 CREATE INDEX IF NOT EXISTS idx_clips_pinned_updated ON clips(pinned, updated_at DESC);
                 CREATE INDEX IF NOT EXISTS idx_clips_kind_updated ON clips(kind, updated_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_clips_collection_updated ON clips(collection, updated_at DESC);
 
                 CREATE TABLE IF NOT EXISTS queue (
                     seq INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -328,6 +329,47 @@ impl Storage {
             )
             .map_err(|e| format!("update pin: {e}"))?;
         Ok(next == 1)
+    }
+
+    pub fn set_collection(&self, id: i64, collection: Option<&str>) -> Result<(), String> {
+        let normalized = collection
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        self.conn
+            .execute(
+                "UPDATE clips SET collection = ?1 WHERE id = ?2",
+                params![normalized, id],
+            )
+            .map_err(|e| format!("set collection: {e}"))?;
+        Ok(())
+    }
+
+    pub fn clear_collection_name(&self, name: &str) -> Result<(), String> {
+        self.conn
+            .execute(
+                "UPDATE clips SET collection = NULL WHERE LOWER(collection) = LOWER(?1)",
+                params![name.trim()],
+            )
+            .map_err(|e| format!("clear collection name: {e}"))?;
+        Ok(())
+    }
+
+    pub fn list_collections(&self) -> Result<Vec<String>, String> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT DISTINCT collection
+                 FROM clips
+                 WHERE collection IS NOT NULL AND TRIM(collection) != ''
+                 ORDER BY collection COLLATE NOCASE ASC",
+            )
+            .map_err(|e| format!("prepare list_collections: {e}"))?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(|e| format!("map list_collections: {e}"))?
+            .filter_map(|r| r.ok())
+            .collect();
+        Ok(rows)
     }
 
     pub fn delete_clip(&self, id: i64) -> Result<(), String> {
@@ -585,12 +627,28 @@ impl Storage {
 
     // ---- Query / Search ----
 
-    pub fn query_clips(&self, tab: Tab, search: &str, limit: usize) -> Result<Vec<ClipItem>, String> {
+    pub fn query_clips(
+        &self,
+        tab: Tab,
+        collection: Option<&str>,
+        search: &str,
+        limit: usize,
+    ) -> Result<Vec<ClipItem>, String> {
         let q = search.trim();
+        let cat = collection.map(str::trim).filter(|s| !s.is_empty());
         let queue_map = self.queue_positions()?;
 
         if tab == Tab::Queue && q.is_empty() {
-            return self.list_queue();
+            let mut items = self.list_queue()?;
+            if let Some(c) = cat {
+                items.retain(|it| {
+                    it.collection
+                        .as_deref()
+                        .map(|v| v.eq_ignore_ascii_case(c))
+                        .unwrap_or(false)
+                });
+            }
+            return Ok(items);
         }
 
         if q.is_empty() {
@@ -600,13 +658,18 @@ impl Storage {
                 Tab::Images => ("c.kind = 'image'", "c.pinned DESC, c.updated_at DESC"),
                 Tab::Queue => ("c.id IN (SELECT clip_id FROM queue)", "c.updated_at DESC"),
             };
+            let cat_sql = if cat.is_some() {
+                "AND LOWER(COALESCE(c.collection, '')) = LOWER(?2)"
+            } else {
+                ""
+            };
             let sql = format!(
                 "SELECT c.id, c.kind, c.content_hash, c.text_content, c.html_content, c.files_json,
                         c.blob_path, c.thumb_path, c.image_width, c.image_height, c.byte_size,
                         c.ocr_text, c.source_app, c.source_title, c.collection, c.pinned,
                         c.use_count, c.created_at, c.updated_at
                  FROM clips c
-                 WHERE {where_clause}
+                 WHERE {where_clause} {cat_sql}
                  ORDER BY {order_clause}
                  LIMIT ?1"
             );
@@ -614,11 +677,17 @@ impl Storage {
                 .conn
                 .prepare(&sql)
                 .map_err(|e| format!("prepare query: {e}"))?;
-            let rows = stmt
-                .query_map(params![limit as i64], |row| row_to_clip(row, &queue_map))
-                .map_err(|e| format!("map query: {e}"))?
-                .filter_map(|r| r.ok())
-                .collect();
+            let rows = if let Some(c) = cat {
+                stmt.query_map(params![limit as i64, c], |row| row_to_clip(row, &queue_map))
+                    .map_err(|e| format!("map query: {e}"))?
+                    .filter_map(|r| r.ok())
+                    .collect()
+            } else {
+                stmt.query_map(params![limit as i64], |row| row_to_clip(row, &queue_map))
+                    .map_err(|e| format!("map query: {e}"))?
+                    .filter_map(|r| r.ok())
+                    .collect()
+            };
             return Ok(rows);
         }
 
@@ -630,6 +699,11 @@ impl Storage {
                 Tab::Images => "AND c.kind = 'image'",
                 Tab::Queue => "AND c.id IN (SELECT clip_id FROM queue)",
             };
+            let cat_sql = if cat.is_some() {
+                "AND LOWER(COALESCE(c.collection, '')) = LOWER(?3)"
+            } else {
+                ""
+            };
             let sql = format!(
                 "SELECT c.id, c.kind, c.content_hash, c.text_content, c.html_content, c.files_json,
                         c.blob_path, c.thumb_path, c.image_width, c.image_height, c.byte_size,
@@ -637,18 +711,26 @@ impl Storage {
                         c.use_count, c.created_at, c.updated_at
                  FROM clips_fts f
                  INNER JOIN clips c ON c.id = f.rowid
-                 WHERE clips_fts MATCH ?1 {tab_filter}
+                 WHERE clips_fts MATCH ?1 {tab_filter} {cat_sql}
                  ORDER BY c.pinned DESC, rank, c.updated_at DESC
                  LIMIT ?2"
             );
             if let Ok(mut stmt) = self.conn.prepare(&sql) {
-                let rows: Vec<ClipItem> = stmt
-                    .query_map(params![fts_query, limit as i64], |row| {
+                let rows: Vec<ClipItem> = if let Some(c) = cat {
+                    stmt.query_map(params![fts_query, limit as i64, c], |row| {
                         row_to_clip(row, &queue_map)
                     })
                     .ok()
                     .map(|iter| iter.filter_map(|r| r.ok()).collect())
-                    .unwrap_or_default();
+                    .unwrap_or_default()
+                } else {
+                    stmt.query_map(params![fts_query, limit as i64], |row| {
+                        row_to_clip(row, &queue_map)
+                    })
+                    .ok()
+                    .map(|iter| iter.filter_map(|r| r.ok()).collect())
+                    .unwrap_or_default()
+                };
                 if !rows.is_empty() {
                     return Ok(rows);
                 }
@@ -661,6 +743,11 @@ impl Storage {
             Tab::Saved => "AND c.pinned = 1",
             Tab::Images => "AND c.kind = 'image'",
             Tab::Queue => "AND c.id IN (SELECT clip_id FROM queue)",
+        };
+        let cat_sql = if cat.is_some() {
+            "AND LOWER(COALESCE(c.collection, '')) = LOWER(?3)"
+        } else {
+            ""
         };
         let sql = format!(
             "SELECT c.id, c.kind, c.content_hash, c.text_content, c.html_content, c.files_json,
@@ -675,7 +762,7 @@ impl Storage {
                 OR LOWER(COALESCE(c.source_title, '')) LIKE ?1
                 OR LOWER(COALESCE(c.files_json, '')) LIKE ?1
                 OR LOWER(COALESCE(c.collection, '')) LIKE ?1
-             ) {tab_filter}
+             ) {tab_filter} {cat_sql}
              ORDER BY c.pinned DESC, c.updated_at DESC
              LIMIT ?2"
         );
@@ -683,11 +770,21 @@ impl Storage {
             .conn
             .prepare(&sql)
             .map_err(|e| format!("prepare like: {e}"))?;
-        let rows = stmt
-            .query_map(params![like, limit as i64], |row| row_to_clip(row, &queue_map))
+        let rows = if let Some(c) = cat {
+            stmt.query_map(params![like, limit as i64, c], |row| {
+                row_to_clip(row, &queue_map)
+            })
             .map_err(|e| format!("map like: {e}"))?
             .filter_map(|r| r.ok())
-            .collect();
+            .collect()
+        } else {
+            stmt.query_map(params![like, limit as i64], |row| {
+                row_to_clip(row, &queue_map)
+            })
+            .map_err(|e| format!("map like: {e}"))?
+            .filter_map(|r| r.ok())
+            .collect()
+        };
         Ok(rows)
     }
 }
@@ -875,7 +972,7 @@ mod tests {
         assert_eq!(q[1].queue_pos, Some(2));
 
         // Search via FTS5.
-        let hits = store.query_clips(Tab::All, "invoice", 20).unwrap();
+        let hits = store.query_clips(Tab::All, None, "invoice", 20).unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].id, b.id);
 
@@ -889,7 +986,7 @@ mod tests {
         assert_eq!(rem2, 0);
 
         // Pinned item remains visible in Saved tab.
-        let saved = store.query_clips(Tab::Saved, "", 20).unwrap();
+        let saved = store.query_clips(Tab::Saved, None, "", 20).unwrap();
         assert_eq!(saved.len(), 1);
         assert_eq!(saved[0].id, a.id);
 
@@ -926,7 +1023,7 @@ mod tests {
         store
             .update_ocr_text(outcome.id, "Receipt Total $129.99")
             .unwrap();
-        let hits = store.query_clips(Tab::Images, "receipt", 10).unwrap();
+        let hits = store.query_clips(Tab::Images, None, "receipt", 10).unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].id, outcome.id);
 
@@ -936,6 +1033,68 @@ mod tests {
 
         store.delete_clip(outcome.id).unwrap();
         assert!(!blob_path.exists());
+
+        drop(store);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn categories_assign_filter_and_clear() {
+        let paths = temp_paths("cats");
+        let root = paths.root.clone();
+        let store = Storage::open(paths).expect("open storage");
+
+        let w = store
+            .insert_clip(
+                &NewClip {
+                    payload: NewClipPayload::Text {
+                        text: "quarterly roadmap prefix doc".into(),
+                        html: None,
+                    },
+                    source_app: Some("Edge".into()),
+                    source_title: None,
+                    pinned: false,
+                    ocr_text: None,
+                },
+                20,
+            )
+            .unwrap();
+        let s = store
+            .insert_clip(
+                &NewClip {
+                    payload: NewClipPayload::Text {
+                        text: "weekend social prefix post".into(),
+                        html: None,
+                    },
+                    source_app: Some("Chrome".into()),
+                    source_title: None,
+                    pinned: false,
+                    ocr_text: None,
+                },
+                20,
+            )
+            .unwrap();
+
+        store.set_collection(w.id, Some("Work")).unwrap();
+        store.set_collection(s.id, Some("Social")).unwrap();
+
+        let cols = store.list_collections().unwrap();
+        assert_eq!(cols, vec!["Social".to_string(), "Work".to_string()]);
+
+        let work_all = store.query_clips(Tab::All, Some("Work"), "", 50).unwrap();
+        assert_eq!(work_all.len(), 1);
+        assert_eq!(work_all[0].id, w.id);
+
+        let work_search = store
+            .query_clips(Tab::All, Some("work"), "prefix", 50)
+            .unwrap();
+        assert_eq!(work_search.len(), 1);
+        assert_eq!(work_search[0].id, w.id);
+
+        store.clear_collection_name("Work").unwrap();
+        let after = store.get_clip(w.id).unwrap().unwrap();
+        assert_eq!(after.collection, None);
+        assert_eq!(store.list_collections().unwrap(), vec!["Social".to_string()]);
 
         drop(store);
         let _ = fs::remove_dir_all(&root);

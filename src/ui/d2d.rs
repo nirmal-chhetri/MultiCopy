@@ -783,3 +783,33 @@ pub fn icon_ocr(
     draw_line_styled(rt, cx, cy - 3.6, cx, cy + 4.2, color, 1.5, Some(style));
     draw_line_styled(rt, cx - 2.0, cy + 4.2, cx + 2.0, cy + 4.2, color, 1.3, Some(style));
 }
+
+pub fn icon_tag(
+    rt: &ID2D1RenderTarget,
+    style: &ID2D1StrokeStyle,
+    cx: f32,
+    cy: f32,
+    color: D2D1_COLOR_F,
+    filled: bool,
+) {
+    // Minimal crisp bookmark/tag outline with top-left pinhole dot
+    let pts = [
+        (cx - 4.8, cy - 3.8),
+        (cx - 0.3, cy - 3.8),
+        (cx + 4.8, cy + 1.1),
+        (cx + 1.2, cy + 4.7),
+        (cx - 4.8, cy - 0.2),
+    ];
+    if filled {
+        let tag_body = rrect(cx - 4.8, cy - 3.5, cx + 4.8, cy + 3.5, 2.2);
+        fill_round_rect(rt, tag_body, color);
+        fill_circle(rt, cx - 2.2, cy, 1.0, D2D1_COLOR_F { r: 0.08, g: 0.09, b: 0.12, a: 0.85 });
+    } else {
+        for i in 0..pts.len() {
+            let (x0, y0) = pts[i];
+            let (x1, y1) = pts[(i + 1) % pts.len()];
+            draw_line_styled(rt, x0, y0, x1, y1, color, 1.25, Some(style));
+        }
+        fill_circle(rt, cx - 2.4, cy - 1.6, 0.9, color);
+    }
+}

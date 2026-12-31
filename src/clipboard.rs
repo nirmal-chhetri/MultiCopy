@@ -23,7 +23,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::Shell::{DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetForegroundWindow, GetWindowTextW, GetWindowThreadProcessId, SetForegroundWindow,
+    GetForegroundWindow, GetWindowTextW, GetWindowThreadProcessId, IsWindow, SetForegroundWindow,
 };
 
 // Tracks the exact Windows clipboard sequence number produced by our own write
@@ -712,6 +712,30 @@ pub fn restore_focus_and_paste(target_hwnd: HWND) {
     }
     std::thread::sleep(Duration::from_millis(30));
     send_ctrl_key(VIRTUAL_KEY(b'V' as u16));
+}
+
+/// Pastes into the user's currently focused external window immediately (when MA_NOACTIVATE
+/// preserved focus), or restores focus to the last tracked external window before pasting.
+pub fn paste_into_target(target_hwnd: HWND, own_pid: u32) -> bool {
+    unsafe {
+        let fg = GetForegroundWindow();
+        if !fg.0.is_null() {
+            let mut fg_pid = 0u32;
+            GetWindowThreadProcessId(fg, Some(&mut fg_pid));
+            if fg_pid != 0 && fg_pid != own_pid {
+                std::thread::sleep(Duration::from_millis(12));
+                send_ctrl_key(VIRTUAL_KEY(b'V' as u16));
+                return true;
+            }
+        }
+        if !target_hwnd.0.is_null() && IsWindow(target_hwnd).as_bool() {
+            let _ = SetForegroundWindow(target_hwnd);
+            std::thread::sleep(Duration::from_millis(35));
+            send_ctrl_key(VIRTUAL_KEY(b'V' as u16));
+            return true;
+        }
+    }
+    false
 }
 
 pub fn trigger_copy_in_foreground() {

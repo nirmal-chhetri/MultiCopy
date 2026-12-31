@@ -12,11 +12,13 @@ mod ui;
 
 use crate::capture::{bgra_to_rgba, make_image_pair_from_rgba};
 use crate::clipboard::{
-    read_current_clipboard, restore_focus_and_paste, should_ignore_recent_self_write,
-    trigger_copy_in_foreground, write_clip_to_clipboard, write_image_to_clipboard,
-    write_text_to_clipboard,
+    paste_into_target, read_current_clipboard, restore_focus_and_paste,
+    should_ignore_recent_self_write, trigger_copy_in_foreground, write_clip_to_clipboard,
+    write_image_to_clipboard, write_text_to_clipboard,
 };
-use crate::config::{load_settings, save_settings, set_startup_enabled, AppPaths, Settings};
+use crate::config::{
+    load_settings, sanitize_categories, save_settings, set_startup_enabled, AppPaths, Settings,
+};
 use crate::model::{AppEvent, ClipKind, NewClip, NewClipPayload, SnipAction, SnipRequest};
 use crate::ocr::WinRtInitGuard;
 use crate::storage::Storage;
@@ -32,6 +34,7 @@ use crate::ui::snip_overlay::SnipOverlay;
 use crate::ui::toast::ToastWindow;
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 use windows::core::PCWSTR;
@@ -46,6 +49,7 @@ use windows::Win32::System::Ole::{OleInitialize, OleUninitialize};
 use windows::Win32::System::Threading::{
     CreateMutexW, GetCurrentProcess, SetProcessWorkingSetSize,
 };
+use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
@@ -53,11 +57,12 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetForegroundWindow, GetMessageW,
-    GetWindowLongPtrW, KillTimer, PostMessageW, PostQuitMessage, RegisterClassW, SetTimer,
-    SetWindowLongPtrW, TranslateMessage, CREATESTRUCTW, GWLP_USERDATA, HWND_MESSAGE, MSG, WM_APP,
-    WM_CLIPBOARDUPDATE, WM_CREATE, WM_DESTROY, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_RBUTTONUP,
-    WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW,
+    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetClassNameW, GetForegroundWindow,
+    GetMessageW, GetWindowLongPtrW, GetWindowThreadProcessId, IsWindow, KillTimer, PostMessageW,
+    PostQuitMessage, RegisterClassW, SetTimer, SetWindowLongPtrW, TranslateMessage, CREATESTRUCTW,
+    EVENT_SYSTEM_FOREGROUND, GWLP_USERDATA, HWND_MESSAGE, MSG, WINEVENT_OUTOFCONTEXT,
+    WINEVENT_SKIPOWNPROCESS, WM_APP, WM_CLIPBOARDUPDATE, WM_CREATE, WM_DESTROY, WM_HOTKEY,
+    WM_LBUTTONDBLCLK, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW,
 };
 
 const MSG_CLASS: &str = "MultiCopyMessageWindow";
@@ -70,6 +75,67 @@ const HK_QUEUE_COPY: i32 = 2; // Ctrl+Shift+C
 const HK_QUEUE_PASTE: i32 = 3; // Ctrl+Shift+V
 const HK_SNIP: i32 = 4; // Alt+Shift+S
 
+static LAST_EXTERNAL_HWND: AtomicIsize = AtomicIsize::new(0);
+static OWN_PID: AtomicU32 = AtomicU32::new(0);
+
+fn record_external_hwnd(hwnd: HWND) {
+    unsafe {
+        if hwnd.0.is_null() || !IsWindow(hwnd).as_bool() {
+            return;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == 0 || pid == OWN_PID.load(Ordering::Relaxed) {
+            return;
+        }
+        let mut cls_buf = [0u16; 64];
+        let len = GetClassNameW(hwnd, &mut cls_buf);
+        if len > 0 {
+            let cls = String::from_utf16_lossy(&cls_buf[..len as usize]);
+            if matches!(
+                cls.as_str(),
+                "Shell_TrayWnd"
+                    | "Shell_SecondaryTrayWnd"
+                    | "NotifyIconOverflowWindow"
+                    | "TopLevelWindowForOverflowXamlIsland"
+                    | "Progman"
+                    | "WorkerW"
+            ) {
+                return;
+            }
+        }
+        LAST_EXTERNAL_HWND.store(hwnd.0 as isize, Ordering::SeqCst);
+    }
+}
+
+fn last_external_hwnd() -> HWND {
+    HWND(LAST_EXTERNAL_HWND.load(Ordering::SeqCst) as *mut _)
+}
+
+unsafe extern "system" fn fg_win_event_proc(
+    _hook: HWINEVENTHOOK,
+    _event: u32,
+    hwnd: HWND,
+    _id_obj: i32,
+    _id_child: i32,
+    _thread: u32,
+    _time: u32,
+) {
+    record_external_hwnd(hwnd);
+}
+
+fn merged_categories(settings: &Settings, storage: &Storage) -> Vec<String> {
+    let mut all = settings.categories.clone();
+    if let Ok(db_cols) = storage.list_collections() {
+        for c in db_cols {
+            if !all.iter().any(|existing| existing.eq_ignore_ascii_case(&c)) {
+                all.push(c);
+            }
+        }
+    }
+    sanitize_categories(all)
+}
+
 struct OcrJob {
     clip_id: i64,
     png_bytes: Vec<u8>,
@@ -79,7 +145,6 @@ struct AppCore {
     msg_hwnd: HWND,
     storage: Storage,
     settings: Settings,
-    prev_hwnd: HWND,
     queue_capture_until: Option<Instant>,
     ocr_tx: Option<Sender<OcrJob>>,
     event_tx: Sender<AppEvent>,
@@ -182,27 +247,48 @@ impl UiBundle {
     fn ensure_palette(&mut self) -> Result<&mut PaletteWindow, String> {
         if self.palette.is_none() {
             let d2d = self.ensure_d2d()?;
-            let msg_hwnd = self.core.borrow().msg_hwnd;
+            let (msg_hwnd, saved_pos, w, h, cats, paused) = {
+                let c = self.core.borrow();
+                let pos = match (c.settings.palette_x, c.settings.palette_y) {
+                    (Some(x), Some(y)) => Some((x, y)),
+                    _ => None,
+                };
+                (
+                    c.msg_hwnd,
+                    pos,
+                    c.settings.palette_w,
+                    c.settings.palette_h,
+                    merged_categories(&c.settings, &c.storage),
+                    c.settings.pause_capture,
+                )
+            };
             let palette_event_tx = self.event_tx.clone();
             let palette_query_core = Rc::clone(&self.core);
             let mut palette = PaletteWindow::new(
                 d2d,
                 self.thumbs_dir.clone(),
                 self.theme,
+                saved_pos,
+                w,
+                h,
+                cats,
                 Box::new(move |evt| {
                     let _ = palette_event_tx.send(evt);
                     unsafe {
                         let _ = PostMessageW(msg_hwnd, WM_APP_EVENT, WPARAM(0), LPARAM(0));
                     }
                 }),
-                Box::new(move |tab, search| {
+                Box::new(move |tab, collection, search| {
                     let c = palette_query_core.borrow();
-                    let items = c.storage.query_clips(tab, search, 200).unwrap_or_default();
+                    let items = c
+                        .storage
+                        .query_clips(tab, collection, search, 200)
+                        .unwrap_or_default();
                     let counts = c.storage.total_counts();
                     (items, counts)
                 }),
             )?;
-            palette.set_paused(self.core.borrow().settings.pause_capture);
+            palette.set_paused(paused);
             self.palette = Some(palette);
         }
         Ok(self.palette.as_mut().unwrap())
@@ -310,12 +396,27 @@ fn run_app() -> Result<(), String> {
         msg_hwnd,
         storage,
         settings,
-        prev_hwnd: HWND::default(),
         queue_capture_until: None,
         ocr_tx: None,
         event_tx: event_tx.clone(),
         clip_retries: 0,
     }));
+
+    OWN_PID.store(std::process::id(), Ordering::SeqCst);
+    unsafe {
+        record_external_hwnd(GetForegroundWindow());
+    }
+    let fg_hook = unsafe {
+        SetWinEventHook(
+            EVENT_SYSTEM_FOREGROUND,
+            EVENT_SYSTEM_FOREGROUND,
+            None,
+            Some(fg_win_event_proc),
+            0,
+            0,
+            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+        )
+    };
 
     let tray = TrayIcon::new(msg_hwnd);
     let edge_event_tx = event_tx.clone();
@@ -392,6 +493,9 @@ fn run_app() -> Result<(), String> {
         let _ = UnregisterHotKey(msg_hwnd, HK_QUEUE_PASTE);
         let _ = UnregisterHotKey(msg_hwnd, HK_SNIP);
         let _ = RemoveClipboardFormatListener(msg_hwnd);
+        if !fg_hook.is_invalid() {
+            let _ = UnhookWinEvent(fg_hook);
+        }
         SetWindowLongPtrW(msg_hwnd, GWLP_USERDATA, 0);
     }
 
@@ -535,14 +639,10 @@ fn handle_event(bundle: &mut UiBundle, event: AppEvent) {
                 }
             } else {
                 unsafe {
-                    let fg = GetForegroundWindow();
-                    let pal_hwnd = bundle.palette.as_ref().map(|p| p.hwnd());
-                    if Some(fg) != pal_hwnd {
-                        bundle.core.borrow_mut().prev_hwnd = fg;
-                    }
+                    record_external_hwnd(GetForegroundWindow());
                 }
                 if let Ok(palette) = bundle.ensure_palette() {
-                    palette.show_near_cursor();
+                    palette.show();
                 }
             }
         }
@@ -750,20 +850,17 @@ fn handle_event(bundle: &mut UiBundle, event: AppEvent) {
             );
         }
         AppEvent::PasteClip { id, plain_text } => {
-            let (clip_opt, blobs_dir, msg_hwnd, prev_hwnd) = {
+            let (clip_opt, blobs_dir, msg_hwnd) = {
                 let c = bundle.core.borrow();
                 let item = c.storage.get_clip(id).ok().flatten();
                 let _ = c.storage.record_paste(id);
-                (
-                    item,
-                    c.storage.paths().blobs_dir.clone(),
-                    c.msg_hwnd,
-                    c.prev_hwnd,
-                )
+                (item, c.storage.paths().blobs_dir.clone(), c.msg_hwnd)
             };
             if let Some(item) = clip_opt {
                 if write_clip_to_clipboard(msg_hwnd, &item, &blobs_dir, plain_text).is_ok() {
-                    restore_focus_and_paste(prev_hwnd);
+                    if !paste_into_target(last_external_hwnd(), OWN_PID.load(Ordering::Relaxed)) {
+                        bundle.show_toast(Some("Copied"), "Ready to paste (Ctrl+V)", 1200);
+                    }
                 }
             }
         }
@@ -800,13 +897,93 @@ fn handle_event(bundle: &mut UiBundle, event: AppEvent) {
             let _ = bundle.core.borrow().storage.delete_clip(id);
             bundle.refresh_palette_if_visible(true);
         }
+        AppEvent::SetCategory { id, category } => {
+            let norm = category
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string());
+            let cats = {
+                let c = bundle.core.borrow();
+                let _ = c.storage.set_collection(id, norm.as_deref());
+                merged_categories(&c.settings, &c.storage)
+            };
+            if let Some(palette) = bundle.palette.as_mut() {
+                palette.set_categories(cats);
+            }
+            bundle.refresh_palette_if_visible(true);
+            bundle.show_toast(
+                Some("Category"),
+                norm.as_deref().unwrap_or("Removed"),
+                1200,
+            );
+        }
+        AppEvent::AddCategory {
+            name,
+            assign_clip_id,
+        } => {
+            let trimmed = name.trim().to_string();
+            if trimmed.is_empty() || trimmed.chars().count() > 24 {
+                return;
+            }
+            let cats = {
+                let mut c = bundle.core.borrow_mut();
+                if !c
+                    .settings
+                    .categories
+                    .iter()
+                    .any(|e| e.eq_ignore_ascii_case(&trimmed))
+                {
+                    c.settings.categories.push(trimmed.clone());
+                    let _ = save_settings(&c.storage.paths().settings_path, &c.settings);
+                }
+                if let Some(cid) = assign_clip_id {
+                    let _ = c.storage.set_collection(cid, Some(&trimmed));
+                }
+                merged_categories(&c.settings, &c.storage)
+            };
+            if let Some(palette) = bundle.palette.as_mut() {
+                palette.set_categories(cats);
+                if assign_clip_id.is_none() {
+                    palette.set_active_category(Some(trimmed.clone()));
+                }
+            }
+            bundle.refresh_palette_if_visible(true);
+            bundle.show_toast(Some("Category"), &trimmed, 1200);
+        }
+        AppEvent::RemoveCategory { name } => {
+            let trimmed = name.trim().to_string();
+            let cats = {
+                let mut c = bundle.core.borrow_mut();
+                c.settings
+                    .categories
+                    .retain(|e| !e.eq_ignore_ascii_case(&trimmed));
+                let _ = save_settings(&c.storage.paths().settings_path, &c.settings);
+                let _ = c.storage.clear_collection_name(&trimmed);
+                merged_categories(&c.settings, &c.storage)
+            };
+            if let Some(palette) = bundle.palette.as_mut() {
+                palette.set_categories(cats);
+                palette.clear_active_category_if_eq(&trimmed);
+            }
+            bundle.refresh_palette_if_visible(false);
+            bundle.show_toast(Some("Category"), &format!("Removed {trimmed}"), 1200);
+        }
+        AppEvent::SavePaletteGeometry { x, y, w, h } => {
+            let mut c = bundle.core.borrow_mut();
+            c.settings.palette_x = Some(x);
+            c.settings.palette_y = Some(y);
+            c.settings.palette_w = w.clamp(360.0, 820.0);
+            c.settings.palette_h = h.clamp(280.0, 900.0);
+            let _ = save_settings(&c.storage.paths().settings_path, &c.settings);
+        }
         AppEvent::ClearQueue => {
             let _ = bundle.core.borrow().storage.clear_queue();
             bundle.refresh_palette_if_visible(true);
             bundle.show_toast(Some("Queue"), "Cleared", 1200);
         }
         AppEvent::PasteAllQueue => {
-            let (items, sep, blobs_dir, msg_hwnd, prev_hwnd) = {
+            let (items, sep, blobs_dir, msg_hwnd) = {
                 let c = bundle.core.borrow();
                 let list = c.storage.list_queue().unwrap_or_default();
                 let _ = c.storage.clear_queue();
@@ -815,12 +992,13 @@ fn handle_event(bundle: &mut UiBundle, event: AppEvent) {
                     c.settings.queue_join_separator.clone(),
                     c.storage.paths().blobs_dir.clone(),
                     c.msg_hwnd,
-                    c.prev_hwnd,
                 )
             };
             if items.is_empty() {
                 return;
             }
+            let own_pid = OWN_PID.load(Ordering::Relaxed);
+            let target = last_external_hwnd();
             let all_text_like = items.iter().all(|it| it.kind != ClipKind::Image);
             if all_text_like {
                 let merged: Vec<String> = items
@@ -829,19 +1007,26 @@ fn handle_event(bundle: &mut UiBundle, event: AppEvent) {
                     .collect();
                 let joined = merged.join(&sep);
                 if write_text_to_clipboard(msg_hwnd, &joined, None).is_ok() {
-                    restore_focus_and_paste(prev_hwnd);
-                    bundle.show_toast(
-                        Some("Pasted All"),
-                        &format!("{} items merged", items.len()),
-                        1600,
-                    );
+                    if paste_into_target(target, own_pid) {
+                        bundle.show_toast(
+                            Some("Pasted All"),
+                            &format!("{} items merged", items.len()),
+                            1600,
+                        );
+                    } else {
+                        bundle.show_toast(
+                            Some("Copied All"),
+                            &format!("{} items merged — press Ctrl+V", items.len()),
+                            1600,
+                        );
+                    }
                 }
             } else {
                 // Mixed queue containing images: paste sequentially with gentle spacing.
                 let count = items.len();
                 for item in &items {
                     if write_clip_to_clipboard(msg_hwnd, item, &blobs_dir, false).is_ok() {
-                        restore_focus_and_paste(prev_hwnd);
+                        let _ = paste_into_target(target, own_pid);
                         std::thread::sleep(Duration::from_millis(90));
                     }
                 }
@@ -851,6 +1036,7 @@ fn handle_event(bundle: &mut UiBundle, event: AppEvent) {
                     1600,
                 );
             }
+            bundle.refresh_palette_if_visible(true);
         }
         AppEvent::TogglePause => {
             let (paused, edge_enabled) = {

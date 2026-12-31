@@ -14,6 +14,23 @@ fn default_true() -> bool {
     true
 }
 
+fn default_palette_w() -> f32 {
+    440.0
+}
+
+fn default_palette_h() -> f32 {
+    480.0
+}
+
+fn default_categories() -> Vec<String> {
+    vec![
+        "Work".to_string(),
+        "Links".to_string(),
+        "Code".to_string(),
+        "Social".to_string(),
+    ]
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Settings {
     pub max_unpinned_items: usize,
@@ -25,6 +42,16 @@ pub struct Settings {
     pub strip_formatting_on_paste: bool,
     #[serde(default = "default_true")]
     pub edge_drop_enabled: bool,
+    #[serde(default)]
+    pub palette_x: Option<i32>,
+    #[serde(default)]
+    pub palette_y: Option<i32>,
+    #[serde(default = "default_palette_w")]
+    pub palette_w: f32,
+    #[serde(default = "default_palette_h")]
+    pub palette_h: f32,
+    #[serde(default = "default_categories")]
+    pub categories: Vec<String>,
 }
 
 impl Default for Settings {
@@ -38,6 +65,11 @@ impl Default for Settings {
             queue_join_separator: "\r\n".to_string(),
             strip_formatting_on_paste: false,
             edge_drop_enabled: true,
+            palette_x: None,
+            palette_y: None,
+            palette_w: default_palette_w(),
+            palette_h: default_palette_h(),
+            categories: default_categories(),
         }
     }
 }
@@ -100,8 +132,34 @@ pub fn load_settings(path: &Path) -> Settings {
     if settings.queue_join_separator.is_empty() {
         settings.queue_join_separator = "\r\n".to_string();
     }
+    if !settings.palette_w.is_finite() {
+        settings.palette_w = default_palette_w();
+    }
+    if !settings.palette_h.is_finite() {
+        settings.palette_h = default_palette_h();
+    }
+    settings.palette_w = settings.palette_w.clamp(360.0, 820.0);
+    settings.palette_h = settings.palette_h.clamp(280.0, 900.0);
+    settings.categories = sanitize_categories(settings.categories);
     settings.start_with_windows = is_startup_enabled();
     settings
+}
+
+pub fn sanitize_categories(raw: Vec<String>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for item in raw {
+        let trimmed = item.trim();
+        if trimmed.is_empty() || trimmed.chars().count() > 24 {
+            continue;
+        }
+        if !out
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(trimmed))
+        {
+            out.push(trimmed.to_string());
+        }
+    }
+    out
 }
 
 pub fn save_settings(path: &Path, settings: &Settings) -> std::io::Result<()> {
