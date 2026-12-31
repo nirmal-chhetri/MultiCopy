@@ -204,6 +204,7 @@ pub enum AppEvent {
     ClearUnpinned,
     ExitApp,
     OcrReady { id: i64, text: String },
+    TrimMemory,
 }
 
 pub fn compact_whitespace(s: &str, max_chars: usize) -> String {

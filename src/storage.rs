@@ -14,6 +14,7 @@ pub struct Storage {
 #[derive(Debug, Clone)]
 pub struct InsertOutcome {
     pub id: i64,
+    #[allow(dead_code)]
     pub is_new: bool,
     pub needs_ocr: bool,
 }
@@ -30,10 +31,16 @@ impl Storage {
             .map_err(|e| format!("fk: {e}"))?;
         conn.busy_timeout(std::time::Duration::from_secs(3))
             .map_err(|e| format!("busy_timeout: {e}"))?;
+        conn.execute_batch("PRAGMA cache_size = -256; PRAGMA mmap_size = 0;")
+            .map_err(|e| format!("memory pragmas: {e}"))?;
 
         let storage = Self { conn, paths };
         storage.init_schema()?;
         Ok(storage)
+    }
+
+    pub fn shrink_memory(&self) {
+        let _ = self.conn.execute_batch("PRAGMA shrink_memory;");
     }
 
     pub fn paths(&self) -> &AppPaths {

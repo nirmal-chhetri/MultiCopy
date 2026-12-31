@@ -185,6 +185,7 @@ impl SnipOverlay {
         self.bg_bitmap = None;
         self.rt = None;
         self.snapshot = None;
+        crate::trim_working_set();
     }
 
     fn selection_rect(&self) -> (i32, i32, i32, i32) {

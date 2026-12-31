@@ -135,10 +135,12 @@ impl ToastWindow {
     }
 
     pub fn hide(&mut self) {
+        self.rt = None;
         unsafe {
             let _ = KillTimer(self.hwnd, TIMER_HIDE);
             let _ = ShowWindow(self.hwnd, SW_HIDE);
         }
+        crate::trim_working_set();
     }
 
     fn ensure_rt(&mut self, w_px: u32, h_px: u32) {

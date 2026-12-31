@@ -247,10 +247,14 @@ impl PaletteWindow {
         }
         self.visible = false;
         self.stop_anim();
-        self.thumbs.clear(); // Release GPU thumbnail bitmaps immediately when hidden.
+        self.rt = None;
+        self.thumbs.clear();
+        self.items.clear();
+        self.items.shrink_to_fit();
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_HIDE);
         }
+        (self.on_event)(AppEvent::TrimMemory);
     }
 
     fn ensure_rt(&mut self, w_px: u32, h_px: u32) {

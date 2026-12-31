@@ -34,11 +34,17 @@ use std::rc::Rc;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{
+    GetLastError, ERROR_ALREADY_EXISTS, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM,
+};
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
-use windows::Win32::System::DataExchange::{AddClipboardFormatListener, RemoveClipboardFormatListener};
+use windows::Win32::System::DataExchange::{
+    AddClipboardFormatListener, RemoveClipboardFormatListener,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::System::Threading::{
+    CreateMutexW, GetCurrentProcess, SetProcessWorkingSetSize,
+};
 use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
@@ -55,6 +61,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 const MSG_CLASS: &str = "MultiCopyMessageWindow";
 const WM_APP_EVENT: u32 = WM_APP + 1;
+const OCR_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
 
 const HK_PALETTE: i32 = 1; // Alt+V
 const HK_QUEUE_COPY: i32 = 2; // Ctrl+Shift+C
@@ -72,16 +79,188 @@ struct AppCore {
     settings: Settings,
     prev_hwnd: HWND,
     queue_capture_until: Option<Instant>,
-    ocr_tx: Sender<OcrJob>,
+    ocr_tx: Option<Sender<OcrJob>>,
+    event_tx: Sender<AppEvent>,
+}
+
+// Helper that cleanly sends or spawns a self-terminating WinRT OCR worker thread.
+fn submit_ocr(core: &Rc<RefCell<AppCore>>, clip_id: i64, png_bytes: Vec<u8>) {
+    let mut pending = Some(OcrJob { clip_id, png_bytes });
+    let mut c = core.borrow_mut();
+    if let Some(tx) = &c.ocr_tx {
+        let job = pending.take().unwrap();
+        match tx.send(job) {
+            Ok(()) => return,
+            Err(send_err) => {
+                pending = Some(send_err.0);
+                c.ocr_tx = None;
+            }
+        }
+    }
+
+    let Some(first_job) = pending else {
+        return;
+    };
+
+    let (tx, rx) = mpsc::channel::<OcrJob>();
+    if tx.send(first_job).is_err() {
+        return;
+    }
+    let bg_tx = c.event_tx.clone();
+    let notify_hwnd = c.msg_hwnd.0 as isize;
+    let spawned = std::thread::Builder::new()
+        .name("multicopy-ocr".to_string())
+        .spawn(move || {
+            let _rt = WinRtInitGuard::multithreaded();
+            loop {
+                match rx.recv_timeout(OCR_IDLE_TIMEOUT) {
+                    Ok(job) => {
+                        if let Ok(text) = ocr::recognize_png(&job.png_bytes) {
+                            let trimmed = text.trim();
+                            if !trimmed.is_empty() {
+                                let _ = bg_tx.send(AppEvent::OcrReady {
+                                    id: job.clip_id,
+                                    text: trimmed.to_string(),
+                                });
+                                unsafe {
+                                    let _ = PostMessageW(
+                                        HWND(notify_hwnd as *mut _),
+                                        WM_APP_EVENT,
+                                        WPARAM(0),
+                                        LPARAM(0),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            drop(_rt);
+            let _ = bg_tx.send(AppEvent::TrimMemory);
+            unsafe {
+                let _ = PostMessageW(
+                    HWND(notify_hwnd as *mut _),
+                    WM_APP_EVENT,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+        });
+    if spawned.is_ok() {
+        c.ocr_tx = Some(tx);
+    }
 }
 
 struct UiBundle {
     core: Rc<RefCell<AppCore>>,
     event_rx: Receiver<AppEvent>,
-    palette: Box<PaletteWindow>,
-    snip: Box<SnipOverlay>,
-    toast: Box<ToastWindow>,
+    event_tx: Sender<AppEvent>,
+    thumbs_dir: std::path::PathBuf,
+    theme: Theme,
+    d2d: Option<Rc<D2dContext>>,
+    palette: Option<Box<PaletteWindow>>,
+    snip: Option<Box<SnipOverlay>>,
+    toast: Option<Box<ToastWindow>>,
     tray: TrayIcon,
+}
+
+impl UiBundle {
+    fn ensure_d2d(&mut self) -> Result<Rc<D2dContext>, String> {
+        if let Some(ctx) = &self.d2d {
+            return Ok(Rc::clone(ctx));
+        }
+        let ctx = Rc::new(D2dContext::new()?);
+        self.d2d = Some(Rc::clone(&ctx));
+        Ok(ctx)
+    }
+
+    fn ensure_palette(&mut self) -> Result<&mut PaletteWindow, String> {
+        if self.palette.is_none() {
+            let d2d = self.ensure_d2d()?;
+            let msg_hwnd = self.core.borrow().msg_hwnd;
+            let palette_event_tx = self.event_tx.clone();
+            let palette_query_core = Rc::clone(&self.core);
+            let mut palette = PaletteWindow::new(
+                d2d,
+                self.thumbs_dir.clone(),
+                self.theme,
+                Box::new(move |evt| {
+                    let _ = palette_event_tx.send(evt);
+                    unsafe {
+                        let _ = PostMessageW(msg_hwnd, WM_APP_EVENT, WPARAM(0), LPARAM(0));
+                    }
+                }),
+                Box::new(move |tab, search| {
+                    let c = palette_query_core.borrow();
+                    let items = c.storage.query_clips(tab, search, 200).unwrap_or_default();
+                    let counts = c.storage.total_counts();
+                    (items, counts)
+                }),
+            )?;
+            palette.set_paused(self.core.borrow().settings.pause_capture);
+            self.palette = Some(palette);
+        }
+        Ok(self.palette.as_mut().unwrap())
+    }
+
+    fn ensure_snip(&mut self) -> Result<&mut SnipOverlay, String> {
+        if self.snip.is_none() {
+            let d2d = self.ensure_d2d()?;
+            let msg_hwnd = self.core.borrow().msg_hwnd;
+            let snip_event_tx = self.event_tx.clone();
+            let snip = SnipOverlay::new(
+                d2d,
+                self.theme,
+                Box::new(move |req| {
+                    let _ = snip_event_tx.send(AppEvent::SnipCompleted(req));
+                    unsafe {
+                        let _ = PostMessageW(msg_hwnd, WM_APP_EVENT, WPARAM(0), LPARAM(0));
+                    }
+                }),
+            )?;
+            self.snip = Some(snip);
+        }
+        Ok(self.snip.as_mut().unwrap())
+    }
+
+    fn ensure_toast(&mut self) -> Result<&mut ToastWindow, String> {
+        if self.toast.is_none() {
+            let d2d = self.ensure_d2d()?;
+            self.toast = Some(ToastWindow::new(d2d, self.theme)?);
+        }
+        Ok(self.toast.as_mut().unwrap())
+    }
+
+    fn show_toast(&mut self, tag: Option<&str>, message: &str, duration_ms: u32) {
+        if let Ok(toast) = self.ensure_toast() {
+            toast.show(tag, message, duration_ms);
+        }
+    }
+
+    fn hide_toast(&mut self) {
+        if let Some(toast) = self.toast.as_mut() {
+            toast.hide();
+        }
+    }
+
+    fn palette_visible(&self) -> bool {
+        self.palette.as_ref().map(|p| p.is_visible()).unwrap_or(false)
+    }
+
+    fn refresh_palette_if_visible(&mut self, preserve_scroll: bool) {
+        if let Some(palette) = self.palette.as_mut() {
+            if palette.is_visible() {
+                palette.refresh_data(preserve_scroll);
+            }
+        }
+    }
+}
+
+pub fn trim_working_set() {
+    unsafe {
+        let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+    }
 }
 
 fn main() {
@@ -115,11 +294,10 @@ fn run_app() -> Result<(), String> {
     let paths = AppPaths::default_dirs();
     let settings = load_settings(&paths.settings_path);
     let storage = Storage::open(paths.clone())?;
+    storage.shrink_memory();
     let theme = Theme::detect();
-    let d2d = Rc::new(D2dContext::new()?);
 
     let (event_tx, event_rx) = mpsc::channel::<AppEvent>();
-    let (ocr_tx, ocr_rx) = mpsc::channel::<OcrJob>();
 
     // Hidden message-only window owns clipboard listener, global hotkeys, and tray icon.
     let msg_hwnd = create_message_window()?;
@@ -130,89 +308,31 @@ fn run_app() -> Result<(), String> {
         settings,
         prev_hwnd: HWND::default(),
         queue_capture_until: None,
-        ocr_tx,
+        ocr_tx: None,
+        event_tx: event_tx.clone(),
     }));
 
-    // Background offline WinRT OCR worker thread (sleeps with 0% CPU when idle).
-    {
-        let bg_tx = event_tx.clone();
-        let notify_hwnd = msg_hwnd.0 as isize;
-        std::thread::Builder::new()
-            .name("multicopy-ocr".to_string())
-            .spawn(move || {
-                let _rt = WinRtInitGuard::multithreaded();
-                while let Ok(job) = ocr_rx.recv() {
-                    if let Ok(text) = ocr::recognize_png(&job.png_bytes) {
-                        let trimmed = text.trim();
-                        if !trimmed.is_empty() {
-                            let _ = bg_tx.send(AppEvent::OcrReady {
-                                id: job.clip_id,
-                                text: trimmed.to_string(),
-                            });
-                            unsafe {
-                                let _ = PostMessageW(
-                                    HWND(notify_hwnd as *mut _),
-                                    WM_APP_EVENT,
-                                    WPARAM(0),
-                                    LPARAM(0),
-                                );
-                            }
-                        }
-                    }
-                }
-            })
-            .map_err(|e| format!("spawn ocr thread: {e}"))?;
-    }
-
-    let palette_event_tx = event_tx.clone();
-    let palette_query_core = Rc::clone(&core);
-    let mut palette = PaletteWindow::new(
-        Rc::clone(&d2d),
-        paths.thumbs_dir.clone(),
-        theme,
-        Box::new(move |evt| {
-            let _ = palette_event_tx.send(evt);
-            unsafe {
-                let hwnd = palette_query_core_hwnd(msg_hwnd);
-                let _ = PostMessageW(hwnd, WM_APP_EVENT, WPARAM(0), LPARAM(0));
-            }
-        }),
-        Box::new(move |tab, search| {
-            let c = palette_query_core.borrow();
-            let items = c.storage.query_clips(tab, search, 200).unwrap_or_default();
-            let counts = c.storage.total_counts();
-            (items, counts)
-        }),
-    )?;
-    palette.set_paused(core.borrow().settings.pause_capture);
-
-    let snip_event_tx = event_tx.clone();
-    let snip_notify_hwnd = msg_hwnd;
-    let snip = SnipOverlay::new(
-        Rc::clone(&d2d),
-        theme,
-        Box::new(move |req| {
-            let _ = snip_event_tx.send(AppEvent::SnipCompleted(req));
-            unsafe {
-                let _ = PostMessageW(snip_notify_hwnd, WM_APP_EVENT, WPARAM(0), LPARAM(0));
-            }
-        }),
-    )?;
-
-    let toast = ToastWindow::new(Rc::clone(&d2d), theme)?;
     let tray = TrayIcon::new(msg_hwnd);
 
     let mut bundle = Box::new(UiBundle {
         core,
         event_rx,
-        palette,
-        snip,
-        toast,
+        event_tx,
+        thumbs_dir: paths.thumbs_dir,
+        theme,
+        d2d: None,
+        palette: None,
+        snip: None,
+        toast: None,
         tray,
     });
 
     unsafe {
-        SetWindowLongPtrW(msg_hwnd, GWLP_USERDATA, bundle.as_mut() as *mut UiBundle as isize);
+        SetWindowLongPtrW(
+            msg_hwnd,
+            GWLP_USERDATA,
+            bundle.as_mut() as *mut UiBundle as isize,
+        );
         let _ = AddClipboardFormatListener(msg_hwnd);
         let _ = RegisterHotKey(msg_hwnd, HK_PALETTE, MOD_ALT | MOD_NOREPEAT, b'V' as u32);
         let _ = RegisterHotKey(
@@ -235,9 +355,8 @@ fn run_app() -> Result<(), String> {
         );
     }
 
-    bundle
-        .toast
-        .show(Some("Ready"), "Alt+V Palette · Alt+Shift+S Snip", 2400);
+    // Boot silently to the system tray with zero D2D/WinRT memory allocated.
+    trim_working_set();
 
     unsafe {
         let mut msg = MSG::default();
@@ -255,10 +374,6 @@ fn run_app() -> Result<(), String> {
     }
 
     Ok(())
-}
-
-fn palette_query_core_hwnd(h: HWND) -> HWND {
-    h
 }
 
 fn create_message_window() -> Result<HWND, String> {
@@ -332,7 +447,9 @@ fn handle_clipboard_update(bundle: &mut UiBundle) {
 
     let outcome = {
         let c = bundle.core.borrow();
-        c.storage.insert_clip(&new_clip, max_unpinned)
+        let res = c.storage.insert_clip(&new_clip, max_unpinned);
+        c.storage.shrink_memory();
+        res
     };
 
     let Ok(out) = outcome else {
@@ -341,10 +458,7 @@ fn handle_clipboard_update(bundle: &mut UiBundle) {
 
     if out.needs_ocr {
         if let Some(png_bytes) = image_png_for_ocr {
-            let _ = bundle.core.borrow().ocr_tx.send(OcrJob {
-                clip_id: out.id,
-                png_bytes,
-            });
+            submit_ocr(&bundle.core, out.id, png_bytes);
         }
     }
 
@@ -357,37 +471,46 @@ fn handle_clipboard_update(bundle: &mut UiBundle) {
         };
         if let (Some(qlen), Some(item)) = q_info {
             let tag = format!("Queue {qlen}");
-            bundle.toast.show(Some(&tag), &item.toast_label(), 1600);
+            bundle.show_toast(Some(&tag), &item.toast_label(), 1600);
         }
     }
 
-    if bundle.palette.is_visible() {
-        bundle.palette.refresh_data(true);
+    bundle.refresh_palette_if_visible(true);
+    if !bundle.palette_visible() {
+        trim_working_set();
     }
 }
 
 fn handle_event(bundle: &mut UiBundle, event: AppEvent) {
     match event {
         AppEvent::OpenPalette => {
-            if bundle.palette.is_visible() {
-                bundle.palette.hide();
+            if bundle.palette_visible() {
+                if let Some(palette) = bundle.palette.as_mut() {
+                    palette.hide();
+                }
             } else {
                 unsafe {
                     let fg = GetForegroundWindow();
-                    if fg != bundle.palette.hwnd() {
+                    let pal_hwnd = bundle.palette.as_ref().map(|p| p.hwnd());
+                    if Some(fg) != pal_hwnd {
                         bundle.core.borrow_mut().prev_hwnd = fg;
                     }
                 }
-                bundle.palette.show_near_cursor();
+                if let Ok(palette) = bundle.ensure_palette() {
+                    palette.show_near_cursor();
+                }
             }
         }
         AppEvent::StartSnip => {
-            bundle.palette.hide();
-            bundle.toast.hide();
+            if let Some(palette) = bundle.palette.as_mut() {
+                palette.hide();
+            }
+            bundle.hide_toast();
             // Small pause lets acrylic palette disappear cleanly before capturing screen pixels.
             std::thread::sleep(Duration::from_millis(60));
-            if let Err(err) = bundle.snip.start() {
-                bundle.toast.show(Some("Snip Error"), &err, 2200);
+            let err = bundle.ensure_snip().and_then(|s| s.start()).err();
+            if let Some(err) = err {
+                bundle.show_toast(Some("Snip Error"), &err, 2200);
             }
         }
         AppEvent::SnipCompleted(req) => handle_snip_completed(bundle, req),
@@ -410,44 +533,42 @@ fn handle_event(bundle: &mut UiBundle, event: AppEvent) {
             }
         }
         AppEvent::TogglePin { id } => {
-            if let Ok(pinned) = bundle.core.borrow().storage.toggle_pin(id) {
-                if bundle.palette.is_visible() {
-                    bundle.palette.refresh_data(true);
-                }
+            let res = bundle.core.borrow().storage.toggle_pin(id);
+            if let Ok(pinned) = res {
+                bundle.refresh_palette_if_visible(true);
                 let msg = if pinned {
                     "Saved to Vault"
                 } else {
                     "Removed from Vault"
                 };
-                bundle.toast.show(Some(if pinned { "Saved" } else { "Unpinned" }), msg, 1300);
+                bundle.show_toast(
+                    Some(if pinned { "Saved" } else { "Unpinned" }),
+                    msg,
+                    1300,
+                );
             }
         }
         AppEvent::ToggleQueue { id } => {
-            if let Ok((added, len)) = bundle.core.borrow().storage.toggle_queue(id) {
-                if bundle.palette.is_visible() {
-                    bundle.palette.refresh_data(true);
-                }
+            let res = bundle.core.borrow().storage.toggle_queue(id);
+            if let Ok((added, len)) = res {
+                bundle.refresh_palette_if_visible(true);
                 let tag = format!("Queue {len}");
                 let msg = if added {
                     "Added to paste queue"
                 } else {
                     "Removed from queue"
                 };
-                bundle.toast.show(Some(&tag), msg, 1300);
+                bundle.show_toast(Some(&tag), msg, 1300);
             }
         }
         AppEvent::DeleteClip { id } => {
             let _ = bundle.core.borrow().storage.delete_clip(id);
-            if bundle.palette.is_visible() {
-                bundle.palette.refresh_data(true);
-            }
+            bundle.refresh_palette_if_visible(true);
         }
         AppEvent::ClearQueue => {
             let _ = bundle.core.borrow().storage.clear_queue();
-            if bundle.palette.is_visible() {
-                bundle.palette.refresh_data(true);
-            }
-            bundle.toast.show(Some("Queue"), "Cleared", 1200);
+            bundle.refresh_palette_if_visible(true);
+            bundle.show_toast(Some("Queue"), "Cleared", 1200);
         }
         AppEvent::PasteAllQueue => {
             let (items, sep, blobs_dir, msg_hwnd, prev_hwnd) = {
@@ -474,9 +595,11 @@ fn handle_event(bundle: &mut UiBundle, event: AppEvent) {
                 let joined = merged.join(&sep);
                 if write_text_to_clipboard(msg_hwnd, &joined, None).is_ok() {
                     restore_focus_and_paste(prev_hwnd);
-                    bundle
-                        .toast
-                        .show(Some("Pasted All"), &format!("{} items merged", items.len()), 1600);
+                    bundle.show_toast(
+                        Some("Pasted All"),
+                        &format!("{} items merged", items.len()),
+                        1600,
+                    );
                 }
             } else {
                 // Mixed queue containing images: paste sequentially with gentle spacing.
@@ -487,9 +610,11 @@ fn handle_event(bundle: &mut UiBundle, event: AppEvent) {
                         std::thread::sleep(Duration::from_millis(90));
                     }
                 }
-                bundle
-                    .toast
-                    .show(Some("Pasted All"), &format!("{count} items pasted in order"), 1600);
+                bundle.show_toast(
+                    Some("Pasted All"),
+                    &format!("{count} items pasted in order"),
+                    1600,
+                );
             }
         }
         AppEvent::TogglePause => {
@@ -500,8 +625,10 @@ fn handle_event(bundle: &mut UiBundle, event: AppEvent) {
                 let _ = save_settings(&c.storage.paths().settings_path, &c.settings);
                 p
             };
-            bundle.palette.set_paused(paused);
-            bundle.toast.show(
+            if let Some(palette) = bundle.palette.as_mut() {
+                palette.set_paused(paused);
+            }
+            bundle.show_toast(
                 Some(if paused { "Paused" } else { "Active" }),
                 if paused {
                     "Clipboard capture paused"
@@ -514,10 +641,12 @@ fn handle_event(bundle: &mut UiBundle, event: AppEvent) {
         AppEvent::ToggleStartup => {
             let next = !bundle.core.borrow().settings.start_with_windows;
             if set_startup_enabled(next).is_ok() {
-                let mut c = bundle.core.borrow_mut();
-                c.settings.start_with_windows = next;
-                let _ = save_settings(&c.storage.paths().settings_path, &c.settings);
-                bundle.toast.show(
+                {
+                    let mut c = bundle.core.borrow_mut();
+                    c.settings.start_with_windows = next;
+                    let _ = save_settings(&c.storage.paths().settings_path, &c.settings);
+                }
+                bundle.show_toast(
                     Some("Startup"),
                     if next {
                         "Will start with Windows"
@@ -529,9 +658,10 @@ fn handle_event(bundle: &mut UiBundle, event: AppEvent) {
             }
         }
         AppEvent::ClearUnpinned => {
-            if let Ok(n) = bundle.core.borrow().storage.clear_unpinned() {
-                bundle.palette.refresh_data(false);
-                bundle.toast.show(
+            let res = bundle.core.borrow().storage.clear_unpinned();
+            if let Ok(n) = res {
+                bundle.refresh_palette_if_visible(false);
+                bundle.show_toast(
                     Some("Cleared"),
                     &format!("Removed {n} unpinned item{}", if n == 1 { "" } else { "s" }),
                     1600,
@@ -540,9 +670,11 @@ fn handle_event(bundle: &mut UiBundle, event: AppEvent) {
         }
         AppEvent::OcrReady { id, text } => {
             let _ = bundle.core.borrow().storage.update_ocr_text(id, &text);
-            if bundle.palette.is_visible() {
-                bundle.palette.refresh_data(true);
-            }
+            bundle.refresh_palette_if_visible(true);
+        }
+        AppEvent::TrimMemory => {
+            bundle.core.borrow().storage.shrink_memory();
+            trim_working_set();
         }
         AppEvent::ExitApp => unsafe {
             PostQuitMessage(0);
@@ -562,13 +694,15 @@ fn handle_snip_completed(bundle: &mut UiBundle, req: SnipRequest) {
 
     if req.action == SnipAction::CopyOcrText {
         // Run offline WinRT OCR right away on the cropped BGRA region.
-        match ocr::recognize_bgra(&req.bgra, req.width, req.height) {
+        let ocr_result = {
+            let _rt = WinRtInitGuard::multithreaded();
+            ocr::recognize_bgra(&req.bgra, req.width, req.height)
+        };
+        match ocr_result {
             Ok(text) => {
                 let trimmed = text.trim();
                 if trimmed.is_empty() {
-                    bundle
-                        .toast
-                        .show(Some("OCR"), "No readable text found in region", 2000);
+                    bundle.show_toast(Some("OCR"), "No readable text found in region", 2000);
                     return;
                 }
                 let _ = write_text_to_clipboard(msg_hwnd, trimmed, None);
@@ -586,18 +720,19 @@ fn handle_snip_completed(bundle: &mut UiBundle, req: SnipRequest) {
                     max_unpinned,
                 );
                 let preview = crate::model::truncate_chars(&trimmed.replace('\n', " "), 40);
-                bundle.toast.show(Some("OCR Copied"), &preview, 2000);
+                bundle.show_toast(Some("OCR Copied"), &preview, 2000);
             }
             Err(err) => {
-                bundle.toast.show(Some("OCR Error"), &err, 2400);
+                bundle.show_toast(Some("OCR Error"), &err, 2400);
             }
         }
+        trim_working_set();
         return;
     }
 
     let rgba = bgra_to_rgba(&req.bgra);
     let Ok((full_png, thumb_png)) = make_image_pair_from_rgba(&rgba, req.width, req.height) else {
-        bundle.toast.show(Some("Snip Error"), "Failed to encode PNG", 2000);
+        bundle.show_toast(Some("Snip Error"), "Failed to encode PNG", 2000);
         return;
     };
 
@@ -622,29 +757,27 @@ fn handle_snip_completed(bundle: &mut UiBundle, req: SnipRequest) {
 
     if let Ok(outcome) = out {
         if auto_ocr && outcome.needs_ocr {
-            let _ = bundle.core.borrow().ocr_tx.send(OcrJob {
-                clip_id: outcome.id,
-                png_bytes: full_png,
-            });
+            submit_ocr(&bundle.core, outcome.id, full_png);
         }
         match req.action {
             SnipAction::CopyImage => {
-                bundle.toast.show(
+                bundle.show_toast(
                     Some("Snipped"),
                     &format!("{}×{} image copied", req.width, req.height),
                     1600,
                 );
             }
             SnipAction::SaveImage => {
-                bundle.toast.show(
+                bundle.show_toast(
                     Some("Saved"),
                     &format!("{}×{} saved to Vault", req.width, req.height),
                     1800,
                 );
             }
             SnipAction::QueueImage => {
-                if let Ok(qlen) = bundle.core.borrow().storage.enqueue(outcome.id) {
-                    bundle.toast.show(
+                let res = bundle.core.borrow().storage.enqueue(outcome.id);
+                if let Ok(qlen) = res {
+                    bundle.show_toast(
                         Some(&format!("Queue {qlen}")),
                         &format!("{}×{} image queued", req.width, req.height),
                         1600,
@@ -672,7 +805,7 @@ fn handle_hotkey(bundle: &mut UiBundle, id: i32) {
                 (res, c.storage.paths().blobs_dir.clone(), c.msg_hwnd)
             };
             let (Some((item, remaining)), blobs_dir, msg_hwnd) = popped else {
-                bundle.toast.show(Some("Queue"), "Empty — Ctrl+Shift+C to add items", 1500);
+                bundle.show_toast(Some("Queue"), "Empty — Ctrl+Shift+C to add items", 1500);
                 return;
             };
             if write_clip_to_clipboard(msg_hwnd, &item, &blobs_dir, false).is_ok() {
@@ -685,12 +818,12 @@ fn handle_hotkey(bundle: &mut UiBundle, id: i32) {
                 } else {
                     format!("{remaining} left")
                 };
-                bundle
-                    .toast
-                    .show(Some(&tag), &format!("Pasted: {}", item.toast_label()), 1400);
-                if bundle.palette.is_visible() {
-                    bundle.palette.refresh_data(true);
-                }
+                bundle.show_toast(
+                    Some(&tag),
+                    &format!("Pasted: {}", item.toast_label()),
+                    1400,
+                );
+                bundle.refresh_palette_if_visible(true);
             }
         }
         _ => {}
@@ -699,8 +832,7 @@ fn handle_hotkey(bundle: &mut UiBundle, id: i32) {
 
 fn drain_events(bundle: &mut UiBundle) {
     loop {
-        let next = bundle.event_rx.try_recv();
-        match next {
+        match bundle.event_rx.try_recv() {
             Ok(evt) => handle_event(bundle, evt),
             Err(_) => break,
         }
@@ -738,9 +870,16 @@ unsafe extern "system" fn msg_wndproc(
             }
             WM_SETTINGCHANGE => {
                 let theme = Theme::detect();
-                bundle.palette.set_theme(theme);
-                bundle.snip.set_theme(theme);
-                bundle.toast.set_theme(theme);
+                bundle.theme = theme;
+                if let Some(palette) = bundle.palette.as_mut() {
+                    palette.set_theme(theme);
+                }
+                if let Some(snip) = bundle.snip.as_mut() {
+                    snip.set_theme(theme);
+                }
+                if let Some(toast) = bundle.toast.as_mut() {
+                    toast.set_theme(theme);
+                }
                 return LRESULT(0);
             }
             WM_TRAYICON => {
