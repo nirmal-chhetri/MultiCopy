@@ -657,14 +657,14 @@ pub fn draw_keycap(
     theme: &Theme,
 ) -> f32 {
     let text_w = d2d.measure_text_width(label, &d2d.fmt_mono_small);
-    let w = (text_w + 10.0).max(19.0);
-    let h = 18.0;
+    let w = (text_w + 12.0).max(22.0);
+    let h = 19.0;
     let top = cy - h * 0.5;
     fill_round_rect(rt, rrect(x, top + 1.0, x + w, top + h + 1.0, 4.5), theme.keycap_shadow);
     let rr = rrect(x, top, x + w, top + h, 4.5);
     fill_round_rect(rt, rr, theme.keycap_bg);
     stroke_specular_round_rect(rt, rr, theme.specular_ctrl_top, theme.specular_ctrl_bot, 0.85);
-    draw_text(rt, label, &d2d.fmt_mono_small, rr.rect, theme.text_secondary);
+    draw_text(rt, label, &d2d.fmt_mono_small, rr.rect, theme.text_primary);
     w
 }
 

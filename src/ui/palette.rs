@@ -58,10 +58,10 @@ const RIGHT_PAD: f32 = 16.0;
 const PREVIEW_L: f32 = SPLIT_X + RIGHT_PAD;
 const PREVIEW_R: f32 = WIN_W - RIGHT_PAD;
 const PREVIEW_T: f32 = HEADER_H + 14.0;
-const PREVIEW_B: f32 = HEADER_H + 258.0;
+const PREVIEW_B: f32 = HEADER_H + 210.0;
 const ACTION_ROW_Y: f32 = PREVIEW_B + 12.0;
 const ACTION_ROW_H: f32 = 28.0;
-const DETAILS_TOP: f32 = ACTION_ROW_Y + ACTION_ROW_H + 14.0;
+const DETAILS_TOP: f32 = ACTION_ROW_Y + ACTION_ROW_H + 12.0;
 
 // Header segmented tab bar geometry (right side)
 const TAB_BAR_W: f32 = 232.0;
@@ -631,7 +631,7 @@ impl PaletteWindow {
                 stroke,
                 (SNIP_BTN_L + SNIP_BTN_R) * 0.5,
                 HEADER_H * 0.5,
-                if snip_hov { t.accent } else { t.text_secondary },
+                if snip_hov { t.accent_fg } else { t.text_secondary },
             );
 
             // Structural hairline dividers (Raycast two-pane grid)
@@ -756,7 +756,7 @@ impl PaletteWindow {
                         if item.kind == ClipKind::Files {
                             icon_folder(&base, stroke, ic_cx, ic_cy, ic_col);
                         } else if item.is_url() {
-                            icon_link(&base, stroke, ic_cx, ic_cy, t.accent);
+                            icon_link(&base, stroke, ic_cx, ic_cy, t.accent_fg);
                         } else if item.is_code_like() {
                             icon_code(&base, stroke, ic_cx, ic_cy, ic_col);
                         } else {
@@ -818,6 +818,10 @@ impl PaletteWindow {
             }
 
             // ---- Right Pane: Live Preview Well + Action Strip + Metadata Inspector ----
+            rt.PushAxisAlignedClip(
+                &rect(SPLIT_X + 1.0, LIST_TOP, WIN_W, LIST_BOTTOM),
+                D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+            );
             if let Some(item) = &active_item {
                 let well = rrect(PREVIEW_L, PREVIEW_T, PREVIEW_R, PREVIEW_B, 9.0);
                 fill_round_rect(&base, well, t.pane_recessed);
@@ -826,9 +830,9 @@ impl PaletteWindow {
                 if let Some((r, g, b, a)) = item.parse_hex_color() {
                     let swatch_rr = rrect(
                         PREVIEW_L + 16.0,
-                        PREVIEW_T + 18.0,
+                        PREVIEW_T + 14.0,
                         PREVIEW_R - 16.0,
-                        PREVIEW_T + 132.0,
+                        PREVIEW_T + 104.0,
                         8.0,
                     );
                     fill_round_rect(&base, swatch_rr, rgba(r, g, b, a as f32 / 255.0));
@@ -844,7 +848,7 @@ impl PaletteWindow {
                         &base,
                         &hex_upper,
                         &self.d2d.fmt_title,
-                        rect(PREVIEW_L + 16.0, PREVIEW_T + 148.0, PREVIEW_R - 16.0, PREVIEW_T + 176.0),
+                        rect(PREVIEW_L + 16.0, PREVIEW_T + 114.0, PREVIEW_R - 16.0, PREVIEW_T + 140.0),
                         t.text_primary,
                     );
                     let rgb_str = format!("rgb({r}, {g}, {b})  ·  alpha {:.0}%", (a as f32 / 255.0) * 100.0);
@@ -852,7 +856,7 @@ impl PaletteWindow {
                         &base,
                         &rgb_str,
                         &self.d2d.fmt_mono,
-                        rect(PREVIEW_L + 16.0, PREVIEW_T + 178.0, PREVIEW_R - 16.0, PREVIEW_T + 206.0),
+                        rect(PREVIEW_L + 16.0, PREVIEW_T + 142.0, PREVIEW_R - 16.0, PREVIEW_T + 166.0),
                         t.text_secondary,
                     );
                 } else if item.kind == ClipKind::Image {
@@ -896,13 +900,13 @@ impl PaletteWindow {
                     }
                 } else if item.kind == ClipKind::Files {
                     let mut fy = PREVIEW_T + 14.0;
-                    for path_str in item.files.iter().take(7) {
+                    for path_str in item.files.iter().take(6) {
                         let p = std::path::Path::new(path_str);
                         let name = p
                             .file_name()
                             .and_then(|s| s.to_str())
                             .unwrap_or(path_str);
-                        icon_folder(&base, stroke, PREVIEW_L + 22.0, fy + 10.0, t.accent);
+                        icon_folder(&base, stroke, PREVIEW_L + 22.0, fy + 10.0, t.accent_fg);
                         draw_text(
                             &base,
                             name,
@@ -910,12 +914,12 @@ impl PaletteWindow {
                             rect(PREVIEW_L + 36.0, fy, PREVIEW_R - 14.0, fy + 20.0),
                             t.text_primary,
                         );
-                        fy += 28.0;
+                        fy += 26.0;
                     }
-                    if item.files.len() > 7 {
+                    if item.files.len() > 6 {
                         draw_text(
                             &base,
-                            &format!("+{} more files", item.files.len() - 7),
+                            &format!("+{} more files", item.files.len() - 6),
                             &self.d2d.fmt_small,
                             rect(PREVIEW_L + 36.0, fy, PREVIEW_R - 14.0, fy + 18.0),
                             t.text_muted,
@@ -929,7 +933,7 @@ impl PaletteWindow {
                         body,
                         if use_mono { &self.d2d.fmt_mono } else { &self.d2d.fmt_body },
                         rect(PREVIEW_L + 14.0, PREVIEW_T + 12.0, PREVIEW_R - 14.0, PREVIEW_B - 12.0),
-                        if item.is_url() { t.accent } else { t.text_primary },
+                        if item.is_url() { t.accent_fg } else { t.text_primary },
                     );
                 }
 
@@ -951,7 +955,7 @@ impl PaletteWindow {
                 );
                 stroke_specular_round_rect(&base, q_rr, t.specular_ctrl_top, t.specular_ctrl_bot, 0.75);
                 if q_active {
-                    icon_check(&base, stroke, q_r.left + 15.0, (q_r.top + q_r.bottom) * 0.5, t.accent);
+                    icon_check(&base, stroke, q_r.left + 15.0, (q_r.top + q_r.bottom) * 0.5, t.accent_fg);
                 } else {
                     icon_plus(&base, stroke, q_r.left + 15.0, (q_r.top + q_r.bottom) * 0.5, t.text_secondary);
                 }
@@ -965,7 +969,7 @@ impl PaletteWindow {
                     &q_lbl,
                     &self.d2d.fmt_small_center,
                     rect(q_r.left + 22.0, q_r.top, q_r.right - 6.0, q_r.bottom),
-                    if q_active { t.accent } else { t.text_primary },
+                    if q_active { t.accent_fg } else { t.text_primary },
                 );
 
                 let p_hov = self.hover == Some(HoverAction::InspectorPin);
@@ -1075,13 +1079,14 @@ impl PaletteWindow {
                     t.text_muted,
                 );
             }
+            rt.PopAxisAlignedClip();
 
             // ---- Bottom Action Bar with Tactile Keycaps ----
             let f_cy = LIST_BOTTOM + FOOTER_H * 0.5;
             let mut kx = 14.0;
             let hints = [
-                ("↵", "Paste"),
-                ("⇧↵", "Plain"),
+                ("Enter", "Paste"),
+                ("Shift", "Plain"),
                 ("Space", "Queue"),
                 ("^S", "Save"),
             ];
@@ -1093,7 +1098,7 @@ impl PaletteWindow {
                     desc,
                     &self.d2d.fmt_small,
                     rect(kx, LIST_BOTTOM, kx + dw + 2.0, WIN_H),
-                    t.text_muted,
+                    t.text_secondary,
                 );
                 kx += dw + 14.0;
             }
@@ -1136,7 +1141,7 @@ impl PaletteWindow {
                     "Clear",
                     &self.d2d.fmt_small_center,
                     clear_r,
-                    if clear_hov { t.danger_color } else { t.text_muted },
+                    if clear_hov { t.danger_color } else { t.text_secondary },
                 );
             } else {
                 let info = format!("{} saved  ·  {} total", self.counts.1, self.counts.0);

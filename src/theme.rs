@@ -30,6 +30,7 @@ pub struct Theme {
     pub text_secondary: D2D1_COLOR_F,
     pub text_muted: D2D1_COLOR_F,
     pub accent: D2D1_COLOR_F,
+    pub accent_fg: D2D1_COLOR_F,
     pub accent_soft: D2D1_COLOR_F,
     pub accent_text: D2D1_COLOR_F,
     pub pin_color: D2D1_COLOR_F,
@@ -38,7 +39,6 @@ pub struct Theme {
     pub toast_bg: D2D1_COLOR_F,
     pub overlay_dim: D2D1_COLOR_F,
     pub toolbar_bg: D2D1_COLOR_F,
-    pub scrim_shadow: D2D1_COLOR_F,
 }
 
 pub const fn rgba(r: u8, g: u8, b: u8, a: f32) -> D2D1_COLOR_F {
@@ -70,6 +70,12 @@ impl Theme {
     }
 
     pub fn dark(accent: D2D1_COLOR_F) -> Self {
+        let accent_fg = D2D1_COLOR_F {
+            r: accent.r * 0.55 + 0.45,
+            g: accent.g * 0.55 + 0.45,
+            b: accent.b * 0.55 + 0.45,
+            a: 0.98,
+        };
         Self {
             is_dark: true,
             surface_tint: rgba(22, 23, 27, 0.78),
@@ -91,7 +97,8 @@ impl Theme {
             text_secondary: rgba(196, 201, 212, 0.80),
             text_muted: rgba(145, 152, 166, 0.66),
             accent,
-            accent_soft: with_alpha(accent, 0.20),
+            accent_fg,
+            accent_soft: with_alpha(accent, 0.22),
             accent_text: rgba(255, 255, 255, 0.98),
             pin_color: rgba(245, 186, 76, 0.95),
             danger_color: rgba(244, 108, 108, 0.94),
@@ -99,11 +106,16 @@ impl Theme {
             toast_bg: rgba(24, 25, 30, 0.86),
             overlay_dim: rgba(6, 8, 12, 0.48),
             toolbar_bg: rgba(24, 26, 32, 0.92),
-            scrim_shadow: rgba(0, 0, 0, 0.40),
         }
     }
 
     pub fn light(accent: D2D1_COLOR_F) -> Self {
+        let accent_fg = D2D1_COLOR_F {
+            r: accent.r * 0.85,
+            g: accent.g * 0.85,
+            b: accent.b * 0.85,
+            a: 0.98,
+        };
         Self {
             is_dark: false,
             surface_tint: rgba(246, 247, 250, 0.84),
@@ -125,6 +137,7 @@ impl Theme {
             text_secondary: rgba(65, 72, 84, 0.82),
             text_muted: rgba(112, 119, 132, 0.76),
             accent,
+            accent_fg,
             accent_soft: with_alpha(accent, 0.15),
             accent_text: rgba(255, 255, 255, 0.98),
             pin_color: rgba(196, 132, 22, 0.95),
@@ -133,7 +146,6 @@ impl Theme {
             toast_bg: rgba(248, 249, 252, 0.90),
             overlay_dim: rgba(12, 14, 18, 0.44),
             toolbar_bg: rgba(248, 249, 252, 0.94),
-            scrim_shadow: rgba(0, 0, 0, 0.22),
         }
     }
 }
