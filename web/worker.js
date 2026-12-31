@@ -378,8 +378,91 @@ const LANDING_HTML = `<!DOCTYPE html>
 
     <footer>
       Built in pure Rust · No accounts, no telemetry, no cloud ·
+      <a href="/privacy">Privacy</a> ·
       <a href="https://github.com/nirmal-chhetri/MultiCopy" target="_blank" rel="noopener">Source code</a>
     </footer>
+  </main>
+</body>
+</html>`;
+
+const PRIVACY_HTML = `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>MultiCopy — Privacy Policy</title>
+  <link rel="icon" type="image/png" href="/logo.png" />
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #080a0f;
+      --text: rgba(248, 249, 252, 0.96);
+      --text-dim: rgba(210, 216, 226, 0.80);
+      --text-muted: rgba(154, 163, 180, 0.72);
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      min-height: 100vh;
+      font-family: "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, sans-serif;
+      color: var(--text);
+      background:
+        radial-gradient(640px 420px at 18% 8%, rgba(59, 130, 246, 0.18), transparent 62%),
+        radial-gradient(560px 400px at 84% 88%, rgba(96, 165, 250, 0.12), transparent 64%),
+        var(--bg);
+      display: flex;
+      justify-content: center;
+      padding: 48px 20px 64px;
+      -webkit-font-smoothing: antialiased;
+    }
+    .glass {
+      position: relative;
+      width: 100%;
+      max-width: 720px;
+      border-radius: 22px;
+      padding: 40px;
+      background: linear-gradient(135deg, rgba(255, 255, 255, 0.10) 0%, rgba(255, 255, 255, 0.03) 40%, rgba(160, 200, 255, 0.05) 100%);
+      backdrop-filter: blur(28px) saturate(160%);
+      -webkit-backdrop-filter: blur(28px) saturate(160%);
+      border: 1px solid rgba(255, 255, 255, 0.16);
+      box-shadow: 0 24px 60px rgba(0, 0, 0, 0.45), inset 0 1px 0 rgba(255, 255, 255, 0.28);
+      line-height: 1.65;
+    }
+    h1 { font-size: 30px; letter-spacing: -0.025em; margin-bottom: 6px; }
+    .meta { font-size: 13px; color: var(--text-muted); margin-bottom: 28px; }
+    h2 { font-size: 17px; margin: 24px 0 8px; color: var(--text); }
+    p, li { font-size: 14.5px; color: var(--text-dim); }
+    ul { padding-left: 20px; display: flex; flex-direction: column; gap: 6px; }
+    code { font-family: "Cascadia Mono", ui-monospace, monospace; font-size: 13px; color: #93c5fd; }
+    a { color: #93c5fd; text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    .back { display: inline-block; margin-top: 30px; font-size: 13.5px; }
+  </style>
+</head>
+<body>
+  <main class="glass">
+    <h1>MultiCopy — Privacy Policy</h1>
+    <p class="meta">Effective date: December 31, 2026 · Developer: Nirmal Chhetri</p>
+
+    <h2>Summary</h2>
+    <p>MultiCopy does <strong>not</strong> collect, store on external servers, sell, or share any personal data. There are no accounts, no analytics, no telemetry SDKs, no crash uploaders, and no advertisements.</p>
+
+    <h2>Local Storage Only</h2>
+    <ul>
+      <li>Clipboard history, saved snippets, categories, image thumbnails, and OCR-extracted text are stored strictly on your own device under <code>%LOCALAPPDATA%\MultiCopy</code>.</li>
+      <li>Screen OCR runs 100% offline using Windows' built-in <code>Windows.Media.Ocr</code> engine.</li>
+      <li>MultiCopy respects Windows clipboard exclusion flags (<code>ExcludeClipboardContentFromMonitorProcessing</code> and <code>CanIncludeInClipboardHistory</code>) and skips common password managers automatically.</li>
+    </ul>
+
+    <h2>Network Usage</h2>
+    <p>MultiCopy does not send your clipboard data over the internet. The only optional outbound network request occurs when you explicitly drag a remote web image URL (<code>https://</code>) onto the Right-Edge Drop Shelf, solely to download that image directly to your local clipboard.</p>
+
+    <h2>Deleting Your Data</h2>
+    <p>You can clear unpinned history anytime from the MultiCopy tray icon menu, delete individual clips inside the app, or remove all stored local data by deleting the <code>%LOCALAPPDATA%\MultiCopy</code> folder.</p>
+
+    <h2>Contact &amp; Open Source</h2>
+    <p>Full source code is available for inspection at <a href="https://github.com/nirmal-chhetri/MultiCopy" target="_blank" rel="noopener">github.com/nirmal-chhetri/MultiCopy</a>. Questions or privacy inquiries can be submitted via GitHub Issues.</p>
+
+    <a class="back" href="/">← Back to MultiCopy</a>
   </main>
 </body>
 </html>`;
@@ -432,6 +515,15 @@ export default {
         headers: {
           "Content-Type": "text/html; charset=utf-8",
           "Cache-Control": "public, max-age=300",
+          "X-Content-Type-Options": "nosniff",
+        },
+      });
+    } else if (path === "/privacy" || path === "/privacy.html") {
+      response = new Response(method === "HEAD" ? null : PRIVACY_HTML, {
+        status: 200,
+        headers: {
+          "Content-Type": "text/html; charset=utf-8",
+          "Cache-Control": "public, max-age=3600",
           "X-Content-Type-Options": "nosniff",
         },
       });
