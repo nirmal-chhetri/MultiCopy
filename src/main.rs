@@ -157,7 +157,6 @@ struct UiBundle {
     event_rx: Receiver<AppEvent>,
     event_tx: Sender<AppEvent>,
     thumbs_dir: std::path::PathBuf,
-    blobs_dir: std::path::PathBuf,
     theme: Theme,
     d2d: Option<Rc<D2dContext>>,
     palette: Option<Box<PaletteWindow>>,
@@ -185,7 +184,6 @@ impl UiBundle {
             let mut palette = PaletteWindow::new(
                 d2d,
                 self.thumbs_dir.clone(),
-                self.blobs_dir.clone(),
                 self.theme,
                 Box::new(move |evt| {
                     let _ = palette_event_tx.send(evt);
@@ -321,7 +319,6 @@ fn run_app() -> Result<(), String> {
         event_rx,
         event_tx,
         thumbs_dir: paths.thumbs_dir,
-        blobs_dir: paths.blobs_dir,
         theme,
         d2d: None,
         palette: None,

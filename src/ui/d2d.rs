@@ -1,5 +1,4 @@
 use crate::capture::{decode_png_to_rgba, rgba_to_bgra};
-use crate::theme::Theme;
 use std::collections::{HashMap, VecDeque};
 use std::mem::ManuallyDrop;
 use std::path::Path;
@@ -26,7 +25,7 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
     DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD,
     DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
-    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING,
+    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
     DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
     DWRITE_WORD_WRAPPING_WRAP,
 };
@@ -51,8 +50,6 @@ pub struct D2dContext {
     pub fmt_title: IDWriteTextFormat,
     pub fmt_mono: IDWriteTextFormat,
     pub fmt_mono_small: IDWriteTextFormat,
-    pub fmt_section: IDWriteTextFormat,
-    pub fmt_meta_val: IDWriteTextFormat,
 }
 
 impl D2dContext {
@@ -150,25 +147,6 @@ impl D2dContext {
                 DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
                 true,
             )?;
-            let fmt_section = make_format(
-                &dwrite,
-                "Segoe UI Variable Small",
-                10.0,
-                DWRITE_FONT_WEIGHT_SEMI_BOLD,
-                DWRITE_TEXT_ALIGNMENT_LEADING,
-                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-                true,
-            )?;
-            let fmt_meta_val = make_format(
-                &dwrite,
-                ui,
-                11.5,
-                DWRITE_FONT_WEIGHT_MEDIUM,
-                DWRITE_TEXT_ALIGNMENT_TRAILING,
-                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-                true,
-            )?;
-
             Ok(Self {
                 factory,
                 dwrite,
@@ -181,8 +159,6 @@ impl D2dContext {
                 fmt_title,
                 fmt_mono,
                 fmt_mono_small,
-                fmt_section,
-                fmt_meta_val,
             })
         }
     }
@@ -454,6 +430,50 @@ pub fn stroke_round_rect(
     }
 }
 
+/// Renders a 3-stop translucent Liquid Glass optical sheen over DWM hardware Acrylic blur.
+pub fn fill_glass_surface(
+    rt: &ID2D1RenderTarget,
+    r: D2D1_ROUNDED_RECT,
+    top_color: D2D1_COLOR_F,
+    mid_color: D2D1_COLOR_F,
+    bottom_color: D2D1_COLOR_F,
+) {
+    let stops = [
+        D2D1_GRADIENT_STOP {
+            position: 0.0,
+            color: top_color,
+        },
+        D2D1_GRADIENT_STOP {
+            position: 0.28,
+            color: mid_color,
+        },
+        D2D1_GRADIENT_STOP {
+            position: 1.0,
+            color: bottom_color,
+        },
+    ];
+    let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+        startPoint: D2D_POINT_2F {
+            x: r.rect.left,
+            y: r.rect.top,
+        },
+        endPoint: D2D_POINT_2F {
+            x: r.rect.left,
+            y: r.rect.bottom,
+        },
+    };
+    unsafe {
+        let Ok(collection) =
+            rt.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)
+        else {
+            return;
+        };
+        if let Ok(brush) = rt.CreateLinearGradientBrush(&props, None, &collection) {
+            rt.FillRoundedRectangle(&r, &brush);
+        }
+    }
+}
+
 /// Renders a Windows 11 Fluent Design 2 top-lit specular border using a vertical linear gradient.
 pub fn stroke_specular_round_rect(
     rt: &ID2D1RenderTarget,
@@ -548,31 +568,6 @@ pub fn draw_bitmap_rounded(
     }
 }
 
-pub fn draw_bitmap_fit_rounded(
-    factory: &ID2D1Factory,
-    rt: &ID2D1RenderTarget,
-    bitmap: &ID2D1Bitmap,
-    box_rect: D2D_RECT_F,
-    radius: f32,
-) {
-    let bsz = unsafe { bitmap.GetSize() };
-    let bw = (box_rect.right - box_rect.left).max(1.0);
-    let bh = (box_rect.bottom - box_rect.top).max(1.0);
-    let scale = (bw / bsz.width.max(1.0)).min(bh / bsz.height.max(1.0));
-    let dw = bsz.width * scale;
-    let dh = bsz.height * scale;
-    let dx = box_rect.left + (bw - dw) * 0.5;
-    let dy = box_rect.top + (bh - dh) * 0.5;
-    draw_bitmap_rounded(
-        factory,
-        rt,
-        bitmap,
-        rect(dx, dy, dx + dw, dy + dh),
-        radius,
-        D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
-    );
-}
-
 pub fn draw_line(
     rt: &ID2D1RenderTarget,
     x0: f32,
@@ -647,27 +642,6 @@ pub fn draw_text(
     }
 }
 
-/// Renders a crisp physical keyboard keycap badge (`↵`, `⇧↵`, `Space`, `^S`) and returns its width.
-pub fn draw_keycap(
-    d2d: &D2dContext,
-    rt: &ID2D1RenderTarget,
-    x: f32,
-    cy: f32,
-    label: &str,
-    theme: &Theme,
-) -> f32 {
-    let text_w = d2d.measure_text_width(label, &d2d.fmt_mono_small);
-    let w = (text_w + 12.0).max(22.0);
-    let h = 19.0;
-    let top = cy - h * 0.5;
-    fill_round_rect(rt, rrect(x, top + 1.0, x + w, top + h + 1.0, 4.5), theme.keycap_shadow);
-    let rr = rrect(x, top, x + w, top + h, 4.5);
-    fill_round_rect(rt, rr, theme.keycap_bg);
-    stroke_specular_round_rect(rt, rr, theme.specular_ctrl_top, theme.specular_ctrl_bot, 0.85);
-    draw_text(rt, label, &d2d.fmt_mono_small, rr.rect, theme.text_primary);
-    w
-}
-
 // ---- Minimal crisp round-capped vector icons ----
 
 pub fn icon_search(
@@ -684,21 +658,21 @@ pub fn icon_search(
                     x: cx - 1.5,
                     y: cy - 1.5,
                 },
-                radiusX: 5.0,
-                radiusY: 5.0,
+                radiusX: 4.8,
+                radiusY: 4.8,
             };
-            rt.DrawEllipse(&e, &brush, 1.5, style);
+            rt.DrawEllipse(&e, &brush, 1.45, style);
             rt.DrawLine(
                 D2D_POINT_2F {
-                    x: cx + 2.3,
-                    y: cy + 2.3,
+                    x: cx + 2.1,
+                    y: cy + 2.1,
                 },
                 D2D_POINT_2F {
-                    x: cx + 6.0,
-                    y: cy + 6.0,
+                    x: cx + 5.6,
+                    y: cy + 5.6,
                 },
                 &brush,
-                1.6,
+                1.55,
                 style,
             );
         }
@@ -713,14 +687,14 @@ pub fn icon_pin(
     color: D2D1_COLOR_F,
     filled: bool,
 ) {
-    let head = rrect(cx - 3.6, cy - 5.2, cx + 3.6, cy - 0.8, 1.4);
+    let head = rrect(cx - 3.4, cy - 5.0, cx + 3.4, cy - 0.8, 1.3);
     if filled {
         fill_round_rect(rt, head, color);
     } else {
         stroke_round_rect(rt, head, color, 1.25);
     }
-    draw_line_styled(rt, cx - 4.8, cy - 0.4, cx + 4.8, cy - 0.4, color, 1.35, Some(style));
-    draw_line_styled(rt, cx, cy - 0.4, cx, cy + 5.6, color, 1.35, Some(style));
+    draw_line_styled(rt, cx - 4.5, cy - 0.4, cx + 4.5, cy - 0.4, color, 1.3, Some(style));
+    draw_line_styled(rt, cx, cy - 0.4, cx, cy + 5.4, color, 1.3, Some(style));
 }
 
 pub fn icon_plus(
@@ -730,8 +704,8 @@ pub fn icon_plus(
     cy: f32,
     color: D2D1_COLOR_F,
 ) {
-    draw_line_styled(rt, cx - 4.2, cy, cx + 4.2, cy, color, 1.5, Some(style));
-    draw_line_styled(rt, cx, cy - 4.2, cx, cy + 4.2, color, 1.5, Some(style));
+    draw_line_styled(rt, cx - 4.0, cy, cx + 4.0, cy, color, 1.45, Some(style));
+    draw_line_styled(rt, cx, cy - 4.0, cx, cy + 4.0, color, 1.45, Some(style));
 }
 
 pub fn icon_check(
@@ -741,22 +715,20 @@ pub fn icon_check(
     cy: f32,
     color: D2D1_COLOR_F,
 ) {
-    draw_line_styled(rt, cx - 4.3, cy + 0.4, cx - 1.1, cy + 3.6, color, 1.6, Some(style));
-    draw_line_styled(rt, cx - 1.1, cy + 3.6, cx + 4.7, cy - 3.1, color, 1.6, Some(style));
+    draw_line_styled(rt, cx - 4.0, cy + 0.4, cx - 1.0, cy + 3.4, color, 1.55, Some(style));
+    draw_line_styled(rt, cx - 1.0, cy + 3.4, cx + 4.4, cy - 2.9, color, 1.55, Some(style));
 }
 
-pub fn icon_trash(
+pub fn icon_close(
     rt: &ID2D1RenderTarget,
     style: &ID2D1StrokeStyle,
     cx: f32,
     cy: f32,
     color: D2D1_COLOR_F,
 ) {
-    draw_line_styled(rt, cx - 4.6, cy - 3.3, cx + 4.6, cy - 3.3, color, 1.25, Some(style));
-    draw_line_styled(rt, cx - 1.9, cy - 5.1, cx + 1.9, cy - 5.1, color, 1.25, Some(style));
-    stroke_round_rect(rt, rrect(cx - 3.4, cy - 3.0, cx + 3.4, cy + 4.8, 1.1), color, 1.2);
-    draw_line_styled(rt, cx - 1.2, cy - 1.0, cx - 1.2, cy + 2.6, color, 1.1, Some(style));
-    draw_line_styled(rt, cx + 1.2, cy - 1.0, cx + 1.2, cy + 2.6, color, 1.1, Some(style));
+    let s = 3.6;
+    draw_line_styled(rt, cx - s, cy - s, cx + s, cy + s, color, 1.4, Some(style));
+    draw_line_styled(rt, cx + s, cy - s, cx - s, cy + s, color, 1.4, Some(style));
 }
 
 pub fn icon_snip(
@@ -766,54 +738,16 @@ pub fn icon_snip(
     cy: f32,
     color: D2D1_COLOR_F,
 ) {
-    let s = 5.2;
-    let l = 3.2;
-    draw_line_styled(rt, cx - s, cy - s, cx - s + l, cy - s, color, 1.45, Some(style));
-    draw_line_styled(rt, cx - s, cy - s, cx - s, cy - s + l, color, 1.45, Some(style));
-    draw_line_styled(rt, cx + s, cy - s, cx + s - l, cy - s, color, 1.45, Some(style));
-    draw_line_styled(rt, cx + s, cy - s, cx + s, cy - s + l, color, 1.45, Some(style));
-    draw_line_styled(rt, cx - s, cy + s, cx - s + l, cy + s, color, 1.45, Some(style));
-    draw_line_styled(rt, cx - s, cy + s, cx - s, cy + s - l, color, 1.45, Some(style));
-    draw_line_styled(rt, cx + s, cy + s, cx + s - l, cy + s, color, 1.45, Some(style));
-    draw_line_styled(rt, cx + s, cy + s, cx + s, cy + s - l, color, 1.45, Some(style));
-}
-
-pub fn icon_text(
-    rt: &ID2D1RenderTarget,
-    style: &ID2D1StrokeStyle,
-    cx: f32,
-    cy: f32,
-    color: D2D1_COLOR_F,
-) {
-    draw_line_styled(rt, cx - 4.5, cy - 3.2, cx + 4.5, cy - 3.2, color, 1.4, Some(style));
-    draw_line_styled(rt, cx - 4.5, cy, cx + 4.5, cy, color, 1.4, Some(style));
-    draw_line_styled(rt, cx - 4.5, cy + 3.2, cx + 1.8, cy + 3.2, color, 1.4, Some(style));
-}
-
-pub fn icon_code(
-    rt: &ID2D1RenderTarget,
-    style: &ID2D1StrokeStyle,
-    cx: f32,
-    cy: f32,
-    color: D2D1_COLOR_F,
-) {
-    draw_line_styled(rt, cx - 2.6, cy - 3.4, cx - 5.6, cy, color, 1.4, Some(style));
-    draw_line_styled(rt, cx - 5.6, cy, cx - 2.6, cy + 3.4, color, 1.4, Some(style));
-    draw_line_styled(rt, cx + 2.6, cy - 3.4, cx + 5.6, cy, color, 1.4, Some(style));
-    draw_line_styled(rt, cx + 5.6, cy, cx + 2.6, cy + 3.4, color, 1.4, Some(style));
-    draw_line_styled(rt, cx + 1.0, cy - 4.2, cx - 1.0, cy + 4.2, color, 1.25, Some(style));
-}
-
-pub fn icon_link(
-    rt: &ID2D1RenderTarget,
-    style: &ID2D1StrokeStyle,
-    cx: f32,
-    cy: f32,
-    color: D2D1_COLOR_F,
-) {
-    stroke_round_rect(rt, rrect(cx - 5.5, cy - 2.8, cx - 0.5, cy + 2.8, 2.5), color, 1.3);
-    stroke_round_rect(rt, rrect(cx + 0.5, cy - 2.8, cx + 5.5, cy + 2.8, 2.5), color, 1.3);
-    draw_line_styled(rt, cx - 2.2, cy, cx + 2.2, cy, color, 1.35, Some(style));
+    let s = 5.0;
+    let l = 3.0;
+    draw_line_styled(rt, cx - s, cy - s, cx - s + l, cy - s, color, 1.4, Some(style));
+    draw_line_styled(rt, cx - s, cy - s, cx - s, cy - s + l, color, 1.4, Some(style));
+    draw_line_styled(rt, cx + s, cy - s, cx + s - l, cy - s, color, 1.4, Some(style));
+    draw_line_styled(rt, cx + s, cy - s, cx + s, cy - s + l, color, 1.4, Some(style));
+    draw_line_styled(rt, cx - s, cy + s, cx - s + l, cy + s, color, 1.4, Some(style));
+    draw_line_styled(rt, cx - s, cy + s, cx - s, cy + s - l, color, 1.4, Some(style));
+    draw_line_styled(rt, cx + s, cy + s, cx + s - l, cy + s, color, 1.4, Some(style));
+    draw_line_styled(rt, cx + s, cy + s, cx + s, cy + s - l, color, 1.4, Some(style));
 }
 
 pub fn icon_folder(
@@ -823,19 +757,19 @@ pub fn icon_folder(
     cy: f32,
     color: D2D1_COLOR_F,
 ) {
-    draw_line_styled(rt, cx - 5.2, cy - 2.5, cx - 1.0, cy - 2.5, color, 1.3, Some(style));
-    draw_line_styled(rt, cx - 5.2, cy - 2.5, cx - 4.4, cy - 4.4, color, 1.3, Some(style));
-    draw_line_styled(rt, cx - 4.4, cy - 4.4, cx - 1.2, cy - 4.4, color, 1.3, Some(style));
-    stroke_round_rect(rt, rrect(cx - 5.5, cy - 2.2, cx + 5.5, cy + 4.6, 1.4), color, 1.3);
+    draw_line_styled(rt, cx - 5.0, cy - 2.3, cx - 1.0, cy - 2.3, color, 1.25, Some(style));
+    draw_line_styled(rt, cx - 5.0, cy - 2.3, cx - 4.2, cy - 4.2, color, 1.25, Some(style));
+    draw_line_styled(rt, cx - 4.2, cy - 4.2, cx - 1.2, cy - 4.2, color, 1.25, Some(style));
+    stroke_round_rect(rt, rrect(cx - 5.3, cy - 2.0, cx + 5.3, cy + 4.4, 1.3), color, 1.25);
 }
 
 pub fn icon_image(rt: &ID2D1RenderTarget, cx: f32, cy: f32, color: D2D1_COLOR_F) {
-    stroke_round_rect(rt, rrect(cx - 5.5, cy - 4.5, cx + 5.5, cy + 4.5, 1.6), color, 1.3);
-    fill_circle(rt, cx - 2.4, cy - 1.6, 1.1, color);
-    draw_line(rt, cx - 4.4, cy + 3.2, cx - 1.0, cy - 0.1, color, 1.2);
-    draw_line(rt, cx - 1.0, cy - 0.1, cx + 1.2, cy + 2.0, color, 1.2);
-    draw_line(rt, cx + 1.2, cy + 2.0, cx + 3.0, cy + 0.4, color, 1.2);
-    draw_line(rt, cx + 3.0, cy + 0.4, cx + 4.6, cy + 3.2, color, 1.2);
+    stroke_round_rect(rt, rrect(cx - 5.3, cy - 4.3, cx + 5.3, cy + 4.3, 1.5), color, 1.25);
+    fill_circle(rt, cx - 2.3, cy - 1.5, 1.05, color);
+    draw_line(rt, cx - 4.2, cy + 3.0, cx - 1.0, cy - 0.1, color, 1.15);
+    draw_line(rt, cx - 1.0, cy - 0.1, cx + 1.1, cy + 1.9, color, 1.15);
+    draw_line(rt, cx + 1.1, cy + 1.9, cx + 2.9, cy + 0.3, color, 1.15);
+    draw_line(rt, cx + 2.9, cy + 0.3, cx + 4.4, cy + 3.0, color, 1.15);
 }
 
 pub fn icon_ocr(

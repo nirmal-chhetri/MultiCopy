@@ -40,17 +40,6 @@ pub enum Tab {
 }
 
 impl Tab {
-    pub const ALL: [Tab; 4] = [Tab::All, Tab::Saved, Tab::Images, Tab::Queue];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Tab::All => "All",
-            Tab::Saved => "Saved",
-            Tab::Images => "Images",
-            Tab::Queue => "Queue",
-        }
-    }
-
     pub fn next(self) -> Tab {
         match self {
             Tab::All => Tab::Saved,
@@ -194,6 +183,7 @@ impl ClipItem {
         (s.lines().count() >= 2 && has_indented_line) || syntax_hits >= 3
     }
 
+#[cfg(test)]
     pub fn word_and_char_stats(&self) -> (usize, usize) {
         let s = self.text_content.as_deref().unwrap_or("");
         let chars = s.chars().count();
@@ -201,6 +191,7 @@ impl ClipItem {
         (words, chars)
     }
 
+#[cfg(test)]
     pub fn type_label(&self) -> String {
         match self.kind {
             ClipKind::Image => match (self.image_width, self.image_height) {
@@ -260,6 +251,7 @@ pub fn parse_hex_str(s: &str) -> Option<(u8, u8, u8, u8)> {
     }
 }
 
+#[cfg(test)]
 pub fn format_bytes(bytes: u64) -> String {
     if bytes < 1024 {
         format!("{bytes} B")
@@ -366,6 +358,7 @@ pub fn truncate_chars(s: &str, max_chars: usize) -> String {
     }
 }
 
+#[cfg(test)]
 pub fn format_relative_time(unix_secs: i64, now_secs: i64) -> String {
     let diff = (now_secs - unix_secs).max(0);
     if diff < 10 {
