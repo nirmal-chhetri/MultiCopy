@@ -144,6 +144,130 @@ impl ClipItem {
             ClipKind::Image => self.ocr_text.clone().filter(|s| !s.trim().is_empty()),
         }
     }
+
+    pub fn parse_hex_color(&self) -> Option<(u8, u8, u8, u8)> {
+        if self.kind != ClipKind::Text {
+            return None;
+        }
+        let s = self.text_content.as_deref()?.trim();
+        parse_hex_str(s)
+    }
+
+    pub fn is_url(&self) -> bool {
+        if self.kind != ClipKind::Text {
+            return false;
+        }
+        let s = self.text_content.as_deref().unwrap_or("").trim();
+        if s.contains(char::is_whitespace) || s.len() < 10 {
+            return false;
+        }
+        let lower = s.to_ascii_lowercase();
+        lower.starts_with("http://") || lower.starts_with("https://")
+    }
+
+    pub fn is_code_like(&self) -> bool {
+        if self.kind != ClipKind::Text || self.parse_hex_color().is_some() || self.is_url() {
+            return false;
+        }
+        let s = self.text_content.as_deref().unwrap_or("").trim();
+        if s.is_empty() {
+            return false;
+        }
+        if (s.starts_with('{') && s.ends_with('}')) || (s.starts_with('[') && s.ends_with(']')) {
+            return true;
+        }
+        let prefixes = [
+            "fn ", "pub fn ", "struct ", "impl ", "let ", "const ", "function ", "def ", "class ",
+            "import ", "SELECT ", "select ", "CREATE ", "curl ", "git ", "cargo ", "npm ",
+        ];
+        if prefixes.iter().any(|p| s.starts_with(p)) {
+            return true;
+        }
+        let has_indented_line = s
+            .lines()
+            .skip(1)
+            .any(|l| l.starts_with("  ") || l.starts_with('\t'));
+        let syntax_hits = s
+            .chars()
+            .filter(|&c| matches!(c, '{' | '}' | ';' | '`' | '='))
+            .count();
+        (s.lines().count() >= 2 && has_indented_line) || syntax_hits >= 3
+    }
+
+    pub fn word_and_char_stats(&self) -> (usize, usize) {
+        let s = self.text_content.as_deref().unwrap_or("");
+        let chars = s.chars().count();
+        let words = s.split_whitespace().count();
+        (words, chars)
+    }
+
+    pub fn type_label(&self) -> String {
+        match self.kind {
+            ClipKind::Image => match (self.image_width, self.image_height) {
+                (Some(w), Some(h)) => format!("Image · {w}×{h}"),
+                _ => "Image".to_string(),
+            },
+            ClipKind::Files => {
+                if self.files.len() == 1 {
+                    "File".to_string()
+                } else {
+                    format!("{} Files", self.files.len())
+                }
+            }
+            ClipKind::Text => {
+                if self.parse_hex_color().is_some() {
+                    "Color".to_string()
+                } else if self.is_url() {
+                    "Link".to_string()
+                } else if self.is_code_like() {
+                    "Code".to_string()
+                } else if self.html_content.is_some() {
+                    "Rich Text".to_string()
+                } else {
+                    "Text".to_string()
+                }
+            }
+        }
+    }
+}
+
+pub fn parse_hex_str(s: &str) -> Option<(u8, u8, u8, u8)> {
+    let hex = s.strip_prefix('#')?;
+    if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    match hex.len() {
+        3 => {
+            let r = u8::from_str_radix(&hex[0..1], 16).ok()? * 17;
+            let g = u8::from_str_radix(&hex[1..2], 16).ok()? * 17;
+            let b = u8::from_str_radix(&hex[2..3], 16).ok()? * 17;
+            Some((r, g, b, 255))
+        }
+        6 => {
+            let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+            let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+            let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+            Some((r, g, b, 255))
+        }
+        8 => {
+            let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+            let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+            let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+            let a = u8::from_str_radix(&hex[6..8], 16).ok()?;
+            Some((r, g, b, a))
+        }
+        _ => None,
+    }
+}
+
+pub fn format_bytes(bytes: u64) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{:.2} MB", bytes as f64 / (1024.0 * 1024.0))
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -199,6 +323,7 @@ pub enum AppEvent {
     OpenPalette,
     StartSnip,
     SnipCompleted(SnipRequest),
+    CopyColorHex(String),
     TogglePause,
     ToggleStartup,
     ClearUnpinned,
@@ -263,4 +388,59 @@ pub fn now_unix_secs() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn text_clip(s: &str) -> ClipItem {
+        ClipItem {
+            id: 1,
+            kind: ClipKind::Text,
+            content_hash: String::new(),
+            text_content: Some(s.to_string()),
+            html_content: None,
+            files: Vec::new(),
+            blob_rel_path: None,
+            thumb_rel_path: None,
+            image_width: None,
+            image_height: None,
+            byte_size: s.len() as u64,
+            ocr_text: None,
+            source_app: None,
+            source_title: None,
+            collection: None,
+            pinned: false,
+            use_count: 0,
+            created_at: 0,
+            updated_at: 0,
+            queue_pos: None,
+        }
+    }
+
+    #[test]
+    fn hex_url_code_and_bytes_helpers() {
+        assert_eq!(text_clip("#f0a").parse_hex_color(), Some((255, 0, 170, 255)));
+        assert_eq!(
+            text_clip(" #1a2B3c ").parse_hex_color(),
+            Some((0x1A, 0x2B, 0x3C, 255))
+        );
+        assert_eq!(
+            text_clip("#11223380").parse_hex_color(),
+            Some((0x11, 0x22, 0x33, 0x80))
+        );
+        assert_eq!(text_clip("#12345").parse_hex_color(), None);
+
+        assert!(text_clip("https://github.com/nirmal-chhetri/MultiCopy").is_url());
+        assert!(!text_clip("https://example.com hello").is_url());
+
+        assert!(text_clip("fn main() {\n  println!(\"hi\");\n}").is_code_like());
+        assert!(text_clip("{\"key\": \"value\"}").is_code_like());
+        assert!(!text_clip("Remember to pick up groceries at 5pm").is_code_like());
+
+        assert_eq!(format_bytes(512), "512 B");
+        assert_eq!(format_bytes(2048), "2.0 KB");
+        assert_eq!(format_bytes(1_572_864), "1.50 MB");
+    }
 }

@@ -157,6 +157,7 @@ struct UiBundle {
     event_rx: Receiver<AppEvent>,
     event_tx: Sender<AppEvent>,
     thumbs_dir: std::path::PathBuf,
+    blobs_dir: std::path::PathBuf,
     theme: Theme,
     d2d: Option<Rc<D2dContext>>,
     palette: Option<Box<PaletteWindow>>,
@@ -184,6 +185,7 @@ impl UiBundle {
             let mut palette = PaletteWindow::new(
                 d2d,
                 self.thumbs_dir.clone(),
+                self.blobs_dir.clone(),
                 self.theme,
                 Box::new(move |evt| {
                     let _ = palette_event_tx.send(evt);
@@ -212,8 +214,8 @@ impl UiBundle {
             let snip = SnipOverlay::new(
                 d2d,
                 self.theme,
-                Box::new(move |req| {
-                    let _ = snip_event_tx.send(AppEvent::SnipCompleted(req));
+                Box::new(move |evt| {
+                    let _ = snip_event_tx.send(evt);
                     unsafe {
                         let _ = PostMessageW(msg_hwnd, WM_APP_EVENT, WPARAM(0), LPARAM(0));
                     }
@@ -319,6 +321,7 @@ fn run_app() -> Result<(), String> {
         event_rx,
         event_tx,
         thumbs_dir: paths.thumbs_dir,
+        blobs_dir: paths.blobs_dir,
         theme,
         d2d: None,
         palette: None,
@@ -514,6 +517,27 @@ fn handle_event(bundle: &mut UiBundle, event: AppEvent) {
             }
         }
         AppEvent::SnipCompleted(req) => handle_snip_completed(bundle, req),
+        AppEvent::CopyColorHex(hex) => {
+            let (msg_hwnd, max_unpinned) = {
+                let c = bundle.core.borrow();
+                (c.msg_hwnd, c.settings.max_unpinned_items)
+            };
+            let _ = write_text_to_clipboard(msg_hwnd, &hex, None);
+            let _ = bundle.core.borrow().storage.insert_clip(
+                &NewClip {
+                    payload: NewClipPayload::Text {
+                        text: hex.clone(),
+                        html: None,
+                    },
+                    source_app: Some("Color Picker".to_string()),
+                    source_title: None,
+                    pinned: false,
+                    ocr_text: None,
+                },
+                max_unpinned,
+            );
+            bundle.show_toast(Some("Color"), &format!("Copied {hex}"), 1600);
+        }
         AppEvent::PasteClip { id, plain_text } => {
             let (clip_opt, blobs_dir, msg_hwnd, prev_hwnd) = {
                 let c = bundle.core.borrow();

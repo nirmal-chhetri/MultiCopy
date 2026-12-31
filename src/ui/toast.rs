@@ -1,6 +1,7 @@
 use crate::theme::Theme;
 use crate::ui::d2d::{
-    apply_acrylic_glass, draw_text, fill_round_rect, rect, rrect, stroke_round_rect, D2dContext,
+    apply_acrylic_glass, draw_text, fill_round_rect, rect, rrect, stroke_specular_round_rect,
+    D2dContext,
 };
 use std::rc::Rc;
 use windows::core::PCWSTR;
@@ -179,7 +180,13 @@ impl ToastWindow {
 
             let outer = rrect(0.5, 0.5, w - 0.5, h - 0.5, 10.0);
             fill_round_rect(&base, outer, t.toast_bg);
-            stroke_round_rect(&base, outer, t.border_strong, 1.0);
+            stroke_specular_round_rect(
+                &base,
+                outer,
+                t.specular_outer_top,
+                t.specular_outer_bot,
+                1.0,
+            );
 
             let mut x = 12.0;
             if let Some(tag) = &self.accent_tag {
