@@ -22,10 +22,11 @@ use crate::ocr::WinRtInitGuard;
 use crate::storage::Storage;
 use crate::theme::Theme;
 use crate::tray::{
-    TrayIcon, ID_TRAY_CLEAR_UNPINNED, ID_TRAY_OPEN, ID_TRAY_PAUSE, ID_TRAY_QUIT, ID_TRAY_SNIP,
-    ID_TRAY_STARTUP, WM_TRAYICON,
+    TrayIcon, ID_TRAY_CLEAR_UNPINNED, ID_TRAY_EDGE_DROP, ID_TRAY_OPEN, ID_TRAY_PAUSE, ID_TRAY_QUIT,
+    ID_TRAY_SNIP, ID_TRAY_STARTUP, WM_TRAYICON,
 };
 use crate::ui::d2d::D2dContext;
+use crate::ui::edge_drop::{EdgeDropShelf, WM_EDGE_ARM, WM_EDGE_DISARM};
 use crate::ui::palette::PaletteWindow;
 use crate::ui::snip_overlay::SnipOverlay;
 use crate::ui::toast::ToastWindow;
@@ -37,11 +38,11 @@ use windows::core::PCWSTR;
 use windows::Win32::Foundation::{
     GetLastError, ERROR_ALREADY_EXISTS, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM,
 };
-use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::DataExchange::{
     AddClipboardFormatListener, RemoveClipboardFormatListener,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Ole::{OleInitialize, OleUninitialize};
 use windows::Win32::System::Threading::{
     CreateMutexW, GetCurrentProcess, SetProcessWorkingSetSize,
 };
@@ -162,6 +163,7 @@ struct UiBundle {
     palette: Option<Box<PaletteWindow>>,
     snip: Option<Box<SnipOverlay>>,
     toast: Option<Box<ToastWindow>>,
+    edge_drop: EdgeDropShelf,
     tray: TrayIcon,
 }
 
@@ -277,7 +279,7 @@ fn main() {
             return;
         }
 
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let _ = OleInitialize(None);
     }
 
     if let Err(_err) = run_app() {
@@ -286,7 +288,7 @@ fn main() {
     }
 
     unsafe {
-        CoUninitialize();
+        OleUninitialize();
     }
 }
 
@@ -313,6 +315,19 @@ fn run_app() -> Result<(), String> {
     }));
 
     let tray = TrayIcon::new(msg_hwnd);
+    let edge_event_tx = event_tx.clone();
+    let edge_active = core.borrow().settings.edge_drop_enabled && !core.borrow().settings.pause_capture;
+    let mut edge_drop = EdgeDropShelf::new(
+        msg_hwnd,
+        theme,
+        Box::new(move |evt| {
+            let _ = edge_event_tx.send(evt);
+            unsafe {
+                let _ = PostMessageW(msg_hwnd, WM_APP_EVENT, WPARAM(0), LPARAM(0));
+            }
+        }),
+    )?;
+    edge_drop.set_enabled(edge_active);
 
     let mut bundle = Box::new(UiBundle {
         core,
@@ -324,6 +339,7 @@ fn run_app() -> Result<(), String> {
         palette: None,
         snip: None,
         toast: None,
+        edge_drop,
         tray,
     });
 
@@ -535,6 +551,126 @@ fn handle_event(bundle: &mut UiBundle, event: AppEvent) {
             );
             bundle.show_toast(Some("Color"), &format!("Copied {hex}"), 1600);
         }
+        AppEvent::EdgeDropCompleted { clip, queue } => {
+            let (max_unpinned, auto_ocr, msg_hwnd) = {
+                let c = bundle.core.borrow();
+                (
+                    c.settings.max_unpinned_items,
+                    c.settings.auto_ocr_images,
+                    c.msg_hwnd,
+                )
+            };
+            let ocr_png = if auto_ocr {
+                match &clip.payload {
+                    NewClipPayload::Image { png_bytes, .. } => Some(png_bytes.clone()),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            let kind = match &clip.payload {
+                NewClipPayload::Image { .. } => ClipKind::Image,
+                NewClipPayload::Files { .. } => ClipKind::Files,
+                NewClipPayload::Text { .. } => ClipKind::Text,
+            };
+            let is_link = match &clip.payload {
+                NewClipPayload::Text { text, .. } => {
+                    let t = text.trim().to_ascii_lowercase();
+                    !t.contains(char::is_whitespace)
+                        && (t.starts_with("http://") || t.starts_with("https://"))
+                }
+                _ => false,
+            };
+            let out = bundle
+                .core
+                .borrow()
+                .storage
+                .insert_clip(&clip, max_unpinned);
+            if let Ok(outcome) = out {
+                let (saved_item, blobs_dir, qlen) = {
+                    let c = bundle.core.borrow();
+                    let q = if queue {
+                        c.storage.enqueue(outcome.id).ok()
+                    } else {
+                        None
+                    };
+                    let item = c.storage.get_clip(outcome.id).ok().flatten();
+                    c.storage.shrink_memory();
+                    (item, c.storage.paths().blobs_dir.clone(), q)
+                };
+                if let Some(item) = &saved_item {
+                    let _ = write_clip_to_clipboard(msg_hwnd, item, &blobs_dir, false);
+                }
+                if outcome.needs_ocr {
+                    if let Some(png) = ocr_png {
+                        submit_ocr(&bundle.core, outcome.id, png);
+                    }
+                }
+                bundle.refresh_palette_if_visible(true);
+                if let Some(ql) = qlen {
+                    let label = saved_item
+                        .as_ref()
+                        .map(|i| i.toast_label())
+                        .unwrap_or_else(|| "Item queued".to_string());
+                    bundle.show_toast(Some(&format!("Queue {ql}")), &label, 1600);
+                } else {
+                    let (tag, msg) = match kind {
+                        ClipKind::Image => (
+                            "Image Copied",
+                            saved_item
+                                .as_ref()
+                                .and_then(|i| match (i.image_width, i.image_height) {
+                                    (Some(w), Some(h)) => Some(format!("{w}×{h} lossless")),
+                                    _ => None,
+                                })
+                                .unwrap_or_else(|| "Lossless image".to_string()),
+                        ),
+                        ClipKind::Files => (
+                            "Files Copied",
+                            saved_item
+                                .as_ref()
+                                .map(|i| i.toast_label())
+                                .unwrap_or_else(|| "Files copied".to_string()),
+                        ),
+                        ClipKind::Text if is_link => (
+                            "Link Copied",
+                            saved_item
+                                .as_ref()
+                                .map(|i| i.toast_label())
+                                .unwrap_or_else(|| "Link copied".to_string()),
+                        ),
+                        ClipKind::Text => (
+                            "Copied",
+                            saved_item
+                                .as_ref()
+                                .map(|i| i.toast_label())
+                                .unwrap_or_else(|| "Text copied".to_string()),
+                        ),
+                    };
+                    bundle.show_toast(Some(tag), &msg, 1500);
+                }
+            }
+        }
+        AppEvent::ToggleEdgeDrop => {
+            let (enabled, paused) = {
+                let mut c = bundle.core.borrow_mut();
+                c.settings.edge_drop_enabled = !c.settings.edge_drop_enabled;
+                let e = c.settings.edge_drop_enabled;
+                let p = c.settings.pause_capture;
+                let _ = save_settings(&c.storage.paths().settings_path, &c.settings);
+                (e, p)
+            };
+            bundle.edge_drop.set_enabled(enabled && !paused);
+            bundle.show_toast(
+                Some("Edge Drop"),
+                if enabled {
+                    "Right-edge drop zone enabled"
+                } else {
+                    "Right-edge drop zone disabled"
+                },
+                1600,
+            );
+        }
         AppEvent::PasteClip { id, plain_text } => {
             let (clip_opt, blobs_dir, msg_hwnd, prev_hwnd) = {
                 let c = bundle.core.borrow();
@@ -639,13 +775,15 @@ fn handle_event(bundle: &mut UiBundle, event: AppEvent) {
             }
         }
         AppEvent::TogglePause => {
-            let paused = {
+            let (paused, edge_enabled) = {
                 let mut c = bundle.core.borrow_mut();
                 c.settings.pause_capture = !c.settings.pause_capture;
                 let p = c.settings.pause_capture;
+                let e = c.settings.edge_drop_enabled;
                 let _ = save_settings(&c.storage.paths().settings_path, &c.settings);
-                p
+                (p, e)
             };
+            bundle.edge_drop.set_enabled(edge_enabled && !paused);
             if let Some(palette) = bundle.palette.as_mut() {
                 palette.set_paused(paused);
             }
@@ -889,9 +1027,20 @@ unsafe extern "system" fn msg_wndproc(
                 drain_events(bundle);
                 return LRESULT(0);
             }
+            WM_EDGE_ARM => {
+                let x = (lparam.0 & 0xFFFF) as i16 as i32;
+                let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                bundle.edge_drop.arm(x, y);
+                return LRESULT(0);
+            }
+            WM_EDGE_DISARM => {
+                bundle.edge_drop.disarm();
+                return LRESULT(0);
+            }
             WM_SETTINGCHANGE => {
                 let theme = Theme::detect();
                 bundle.theme = theme;
+                bundle.edge_drop.set_theme(theme);
                 if let Some(palette) = bundle.palette.as_mut() {
                     palette.set_theme(theme);
                 }
@@ -908,14 +1057,19 @@ unsafe extern "system" fn msg_wndproc(
                 if event == WM_LBUTTONDBLCLK {
                     handle_event(bundle, AppEvent::OpenPalette);
                 } else if event == WM_RBUTTONUP {
-                    let (paused, startup) = {
+                    let (paused, startup, edge_drop) = {
                         let c = bundle.core.borrow();
-                        (c.settings.pause_capture, c.settings.start_with_windows)
+                        (
+                            c.settings.pause_capture,
+                            c.settings.start_with_windows,
+                            c.settings.edge_drop_enabled,
+                        )
                     };
-                    if let Some(cmd) = bundle.tray.show_context_menu(paused, startup) {
+                    if let Some(cmd) = bundle.tray.show_context_menu(paused, startup, edge_drop) {
                         match cmd {
                             ID_TRAY_OPEN => handle_event(bundle, AppEvent::OpenPalette),
                             ID_TRAY_SNIP => handle_event(bundle, AppEvent::StartSnip),
+                            ID_TRAY_EDGE_DROP => handle_event(bundle, AppEvent::ToggleEdgeDrop),
                             ID_TRAY_PAUSE => handle_event(bundle, AppEvent::TogglePause),
                             ID_TRAY_STARTUP => handle_event(bundle, AppEvent::ToggleStartup),
                             ID_TRAY_CLEAR_UNPINNED => handle_event(bundle, AppEvent::ClearUnpinned),

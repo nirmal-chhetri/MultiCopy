@@ -21,6 +21,7 @@ pub const ID_TRAY_PAUSE: usize = 1003;
 pub const ID_TRAY_STARTUP: usize = 1004;
 pub const ID_TRAY_CLEAR_UNPINNED: usize = 1005;
 pub const ID_TRAY_QUIT: usize = 1006;
+pub const ID_TRAY_EDGE_DROP: usize = 1007;
 
 pub struct TrayIcon {
     hwnd: HWND,
@@ -62,12 +63,23 @@ impl TrayIcon {
         }
     }
 
-    pub fn show_context_menu(&self, paused: bool, startup_enabled: bool) -> Option<usize> {
+    pub fn show_context_menu(
+        &self,
+        paused: bool,
+        startup_enabled: bool,
+        edge_drop_enabled: bool,
+    ) -> Option<usize> {
         unsafe {
             let menu = CreatePopupMenu().ok()?;
             append_item(menu, ID_TRAY_OPEN, "Open MultiCopy\tAlt+V", None);
             append_item(menu, ID_TRAY_SNIP, "Snip Screen / OCR\tAlt+Shift+S", None);
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+            append_item(
+                menu,
+                ID_TRAY_EDGE_DROP,
+                "Right-Edge Drop Zone",
+                Some(edge_drop_enabled),
+            );
             append_item(menu, ID_TRAY_PAUSE, "Pause Capture", Some(paused));
             append_item(
                 menu,

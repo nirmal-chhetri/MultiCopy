@@ -10,6 +10,10 @@ use windows::Win32::System::Registry::{
 const RUN_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 const APP_VALUE_NAME: &str = "MultiCopy";
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Settings {
     pub max_unpinned_items: usize,
@@ -19,6 +23,8 @@ pub struct Settings {
     pub dedup_window_secs: i64,
     pub queue_join_separator: String,
     pub strip_formatting_on_paste: bool,
+    #[serde(default = "default_true")]
+    pub edge_drop_enabled: bool,
 }
 
 impl Default for Settings {
@@ -31,6 +37,7 @@ impl Default for Settings {
             dedup_window_secs: 2,
             queue_join_separator: "\r\n".to_string(),
             strip_formatting_on_paste: false,
+            edge_drop_enabled: true,
         }
     }
 }

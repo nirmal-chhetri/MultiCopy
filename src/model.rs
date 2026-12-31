@@ -316,6 +316,8 @@ pub enum AppEvent {
     StartSnip,
     SnipCompleted(SnipRequest),
     CopyColorHex(String),
+    EdgeDropCompleted { clip: NewClip, queue: bool },
+    ToggleEdgeDrop,
     TogglePause,
     ToggleStartup,
     ClearUnpinned,

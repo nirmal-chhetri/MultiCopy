@@ -3,6 +3,11 @@ use windows::Win32::Graphics::Gdi::{
     BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetDIBits,
     ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, SRCCOPY,
 };
+use windows::Win32::Graphics::Imaging::{
+    CLSID_WICImagingFactory, GUID_WICPixelFormat32bppRGBA, IWICImagingFactory,
+    WICConvertBitmapSource, WICDecodeMetadataCacheOnDemand,
+};
+use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
 use windows::Win32::UI::WindowsAndMessaging::{
     GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
 };
@@ -283,6 +288,79 @@ pub fn make_image_pair_from_rgba(
     Ok((full_png, thumb_png))
 }
 
+/// Decodes PNG, JPEG, WebP, GIF, BMP, TIFF, etc. at 100% native resolution using Windows WIC.
+pub fn decode_any_image_to_rgba(bytes: &[u8]) -> Result<(Vec<u8>, u32, u32), String> {
+    if bytes.is_empty() {
+        return Err("empty image buffer".to_string());
+    }
+    unsafe {
+        let factory: IWICImagingFactory =
+            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)
+                .map_err(|e| format!("WIC factory: {e}"))?;
+        let stream = factory
+            .CreateStream()
+            .map_err(|e| format!("WIC CreateStream: {e}"))?;
+        stream
+            .InitializeFromMemory(bytes)
+            .map_err(|e| format!("WIC InitializeFromMemory: {e}"))?;
+        let decoder = factory
+            .CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand)
+            .map_err(|e| format!("WIC CreateDecoderFromStream: {e}"))?;
+        let frame = decoder
+            .GetFrame(0)
+            .map_err(|e| format!("WIC GetFrame(0): {e}"))?;
+        let converted = WICConvertBitmapSource(&GUID_WICPixelFormat32bppRGBA, &frame)
+            .map_err(|e| format!("WICConvertBitmapSource: {e}"))?;
+        let mut width = 0u32;
+        let mut height = 0u32;
+        converted
+            .GetSize(&mut width, &mut height)
+            .map_err(|e| format!("WIC GetSize: {e}"))?;
+        if width == 0 || height == 0 {
+            return Err("WIC decoded 0x0 image".to_string());
+        }
+        let stride = width
+            .checked_mul(4)
+            .ok_or_else(|| "image stride overflow".to_string())?;
+        let total = (stride as usize)
+            .checked_mul(height as usize)
+            .ok_or_else(|| "image buffer overflow".to_string())?;
+        let mut rgba = vec![0u8; total];
+        converted
+            .CopyPixels(std::ptr::null(), stride, &mut rgba)
+            .map_err(|e| format!("WIC CopyPixels: {e}"))?;
+        Ok((rgba, width, height))
+    }
+}
+
+/// Builds a 100% lossless full-resolution PNG + 280x160 list thumbnail from any image bytes.
+/// Valid PNG inputs are kept verbatim byte-for-byte with zero re-encoding.
+pub fn make_lossless_image_clip(
+    original_bytes: &[u8],
+) -> Result<(Vec<u8>, Vec<u8>, u32, u32), String> {
+    let (rgba, width, height) = decode_any_image_to_rgba(original_bytes)?;
+    let full_png = if original_bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        original_bytes.to_vec()
+    } else {
+        encode_png_from_rgba(&rgba, width, height)?
+    };
+    let (thumb_rgba, tw, th) =
+        resize_rgba_fit(&rgba, width, height, THUMB_MAX_WIDTH, THUMB_MAX_HEIGHT);
+    let thumb_png = encode_png_from_rgba(&thumb_rgba, tw, th)?;
+    Ok((full_png, thumb_png, width, height))
+}
+
+pub fn is_image_extension(path: &str) -> bool {
+    let ext = std::path::Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase());
+    matches!(
+        ext.as_deref(),
+        Some("png" | "jpg" | "jpeg" | "webp" | "bmp" | "gif" | "tif" | "tiff" | "avif")
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -319,5 +397,31 @@ mod tests {
         assert_eq!(bh, 140);
         assert_eq!(big.len(), 280 * 140 * 4);
         assert!(!thumb_bytes.is_empty());
+    }
+
+    #[test]
+    fn wic_lossless_png_and_extensions() {
+        assert!(is_image_extension(r"C:\Users\me\photo.JPG"));
+        assert!(is_image_extension("shot.webp"));
+        assert!(!is_image_extension("report.pdf"));
+
+        unsafe {
+            let _ = windows::Win32::System::Com::CoInitializeEx(
+                None,
+                windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
+            );
+        }
+        let rgba = vec![
+            255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 0, 128,
+        ];
+        let png = encode_png_from_rgba(&rgba, 2, 2).unwrap();
+        let (full, thumb, w, h) = make_lossless_image_clip(&png).unwrap();
+        assert_eq!((w, h), (2, 2));
+        // PNG bytes preserved verbatim with zero re-encoding.
+        assert_eq!(full, png);
+        assert!(!thumb.is_empty());
+        let (decoded, dw, dh) = decode_any_image_to_rgba(&full).unwrap();
+        assert_eq!((dw, dh), (2, 2));
+        assert_eq!(decoded, rgba);
     }
 }
