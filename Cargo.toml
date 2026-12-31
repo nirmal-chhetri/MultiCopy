@@ -1,6 +1,6 @@
 [package]
 name = "multicopy"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Ultra-lightweight pure-Rust native Windows 11 clipboard manager, FIFO batch paste queue, saved vault, and screen-capture + offline OCR utility."
 

@@ -1,0 +1,45 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Run unit tests
+        run: cargo test
+
+      - name: Build MultiCopy release binary
+        run: cargo build --release
+
+      - name: Build 1-click installer
+        run: cargo build --release --manifest-path installer/Cargo.toml
+
+      - name: Stage release artifacts
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item target/release/multicopy.exe dist/MultiCopy.exe -Force
+          Copy-Item installer/target/release/multicopy-setup.exe dist/MultiCopy-Setup.exe -Force
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/MultiCopy-Setup.exe
+            dist/MultiCopy.exe
+          generate_release_notes: true

@@ -1,4 +1,6 @@
 /target/
+/installer/target/
+/dist/
 *.pdb
 *.tmp
 Thumbs.db

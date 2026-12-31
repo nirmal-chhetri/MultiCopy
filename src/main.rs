@@ -49,6 +49,7 @@ use windows::Win32::System::DataExchange::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Ole::{OleInitialize, OleUninitialize};
+use windows::Win32::System::Registry::{RegDeleteTreeW, HKEY_CURRENT_USER};
 use windows::Win32::System::Threading::{
     CreateMutexW, GetCurrentProcess, SetProcessWorkingSetSize,
 };
@@ -60,12 +61,14 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetClassNameW, GetForegroundWindow,
-    GetMessageW, GetWindowLongPtrW, GetWindowThreadProcessId, IsWindow, KillTimer, PostMessageW,
-    PostQuitMessage, RegisterClassW, SetTimer, SetWindowLongPtrW, TranslateMessage, CREATESTRUCTW,
-    EVENT_SYSTEM_FOREGROUND, GWLP_USERDATA, HWND_MESSAGE, MSG, WINEVENT_OUTOFCONTEXT,
-    WINEVENT_SKIPOWNPROCESS, WM_APP, WM_CLIPBOARDUPDATE, WM_CREATE, WM_DESTROY, WM_HOTKEY,
-    WM_LBUTTONDBLCLK, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW,
+    CreateWindowExW, DefWindowProcW, DispatchMessageW, FindWindowExW, GetClassNameW,
+    GetForegroundWindow, GetMessageW, GetWindowLongPtrW, GetWindowThreadProcessId, IsWindow,
+    KillTimer, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassW, SetTimer,
+    SetWindowLongPtrW, TranslateMessage, CREATESTRUCTW, EVENT_SYSTEM_FOREGROUND, GWLP_USERDATA,
+    HWND_MESSAGE, IDYES, MB_ICONINFORMATION, MB_ICONQUESTION, MB_OK, MB_YESNO, MSG,
+    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_CLIPBOARDUPDATE, WM_CLOSE,
+    WM_CREATE, WM_DESTROY, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER,
+    WNDCLASSW,
 };
 
 const MSG_CLASS: &str = "MultiCopyMessageWindow";
@@ -388,17 +391,102 @@ pub fn trim_working_set() {
     }
 }
 
+const UNINSTALL_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\MultiCopy";
+
+fn wide_null(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn find_existing_msg_window() -> Option<HWND> {
+    unsafe {
+        let cls = wide_null(MSG_CLASS);
+        FindWindowExW(HWND_MESSAGE, None, PCWSTR(cls.as_ptr()), PCWSTR::null())
+            .ok()
+            .filter(|h| !h.0.is_null())
+    }
+}
+
+fn run_uninstall() {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    unsafe {
+        let text = wide_null(
+            "Remove MultiCopy from this PC?\n\nYour saved clipboard history in %LOCALAPPDATA%\\MultiCopy will be kept unless you delete it manually.",
+        );
+        let title = wide_null("Uninstall MultiCopy");
+        let answer = MessageBoxW(
+            None,
+            PCWSTR(text.as_ptr()),
+            PCWSTR(title.as_ptr()),
+            MB_YESNO | MB_ICONQUESTION,
+        );
+        if answer != IDYES {
+            return;
+        }
+
+        // Gracefully stop any running instance.
+        if let Some(existing) = find_existing_msg_window() {
+            let _ = PostMessageW(existing, WM_CLOSE, WPARAM(0), LPARAM(0));
+            for _ in 0..16 {
+                std::thread::sleep(Duration::from_millis(50));
+                if find_existing_msg_window().is_none() {
+                    break;
+                }
+            }
+        }
+
+        let _ = set_startup_enabled(false);
+        let key = wide_null(UNINSTALL_KEY);
+        let _ = RegDeleteTreeW(HKEY_CURRENT_USER, PCWSTR(key.as_ptr()));
+
+        if let Some(appdata) = std::env::var_os("APPDATA") {
+            let lnk = std::path::PathBuf::from(appdata)
+                .join("Microsoft")
+                .join("Windows")
+                .join("Start Menu")
+                .join("Programs")
+                .join("MultiCopy.lnk");
+            let _ = std::fs::remove_file(lnk);
+        }
+
+        if let Ok(exe) = std::env::current_exe() {
+            let cmd_str = format!("ping 127.0.0.1 -n 2 >nul & del /F /Q \"{}\"", exe.display());
+            let _ = std::process::Command::new("cmd.exe")
+                .args(["/C", &cmd_str])
+                .creation_flags(CREATE_NO_WINDOW)
+                .spawn();
+        }
+
+        let done_text = wide_null("MultiCopy has been uninstalled.");
+        let _ = MessageBoxW(
+            None,
+            PCWSTR(done_text.as_ptr()),
+            PCWSTR(title.as_ptr()),
+            MB_OK | MB_ICONINFORMATION,
+        );
+    }
+}
+
 fn main() {
+    if std::env::args().any(|a| a.eq_ignore_ascii_case("--uninstall")) {
+        run_uninstall();
+        return;
+    }
+
     unsafe {
         // Must be called before creating any window so coordinates and acrylic render sharp at any DPI.
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 
-        // Single-instance guard.
+        // Single-instance guard: re-launching opens the floating palette instead of doing nothing.
         let mutex_name: Vec<u16> = "Global\\MultiCopy_SingleInstance_v1\0"
             .encode_utf16()
             .collect();
         let _mutex = CreateMutexW(None, true, PCWSTR(mutex_name.as_ptr()));
         if GetLastError() == ERROR_ALREADY_EXISTS {
+            if let Some(existing) = find_existing_msg_window() {
+                let _ = PostMessageW(existing, WM_HOTKEY, WPARAM(HK_PALETTE as usize), LPARAM(0));
+            }
             return;
         }
 
@@ -417,8 +505,12 @@ fn main() {
 
 fn run_app() -> Result<(), String> {
     let paths = AppPaths::default_dirs();
+    let is_first_run = !paths.settings_path.exists();
     let settings = load_settings(&paths.settings_path);
     let storage = Storage::open(paths.clone())?;
+    if is_first_run {
+        let _ = save_settings(&paths.settings_path, &settings);
+    }
     storage.shrink_memory();
     let theme = Theme::detect();
 
@@ -514,8 +606,16 @@ fn run_app() -> Result<(), String> {
     // Seed whatever is already on the clipboard so Alt+V is immediately useful on launch.
     handle_clipboard_update(&mut bundle, true);
 
-    // Boot silently to the system tray with zero D2D/WinRT memory allocated.
-    trim_working_set();
+    if is_first_run {
+        bundle.show_toast(
+            Some("MultiCopy Ready"),
+            "Press Alt+V anytime · Drag to right edge to copy",
+            4500,
+        );
+    } else {
+        // Boot silently to the system tray with zero D2D/WinRT memory allocated.
+        trim_working_set();
+    }
 
     unsafe {
         let mut msg = MSG::default();
@@ -1608,7 +1708,7 @@ unsafe extern "system" fn msg_wndproc(
                 }
                 return LRESULT(0);
             }
-            WM_DESTROY => {
+            WM_CLOSE | WM_DESTROY => {
                 PostQuitMessage(0);
                 return LRESULT(0);
             }

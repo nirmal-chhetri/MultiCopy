@@ -1,0 +1,28 @@
+1 ICON "../../assets/multicopy.ico"
+
+1 VERSIONINFO
+FILEVERSION 0,2,0,0
+PRODUCTVERSION 0,2,0,0
+FILEFLAGSMASK 0x3fL
+FILEFLAGS 0x0L
+FILEOS 0x40004L
+FILETYPE 0x1L
+FILESUBTYPE 0x0L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "FileDescription", "MultiCopy 1-Click Installer"
+            VALUE "FileVersion", "0.2.0.0"
+            VALUE "InternalName", "multicopy-setup"
+            VALUE "OriginalFilename", "MultiCopy-Setup.exe"
+            VALUE "ProductName", "MultiCopy Setup"
+            VALUE "ProductVersion", "0.2.0.0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END
