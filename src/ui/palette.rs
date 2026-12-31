@@ -107,6 +107,7 @@ impl PaletteWindow {
                 hInstance: hinst,
                 lpszClassName: PCWSTR(class_w.as_ptr()),
                 hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+                hIcon: crate::tray::load_app_icon(false),
                 ..Default::default()
             };
             let _ = RegisterClassW(&wc);

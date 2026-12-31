@@ -1,13 +1,16 @@
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{HWND, POINT};
+use windows::Win32::Foundation::{HANDLE, HWND, POINT};
 use windows::Win32::Graphics::Gdi::{CreateBitmap, DeleteObject};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, DestroyIcon, DestroyMenu, GetCursorPos,
-    SetForegroundWindow, TrackPopupMenu, HICON, ICONINFO, MF_CHECKED, MF_SEPARATOR, MF_STRING,
-    MF_UNCHECKED, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP,
+    GetSystemMetrics, LoadImageW, SetForegroundWindow, TrackPopupMenu, HICON, ICONINFO,
+    IMAGE_ICON, LR_DEFAULTCOLOR, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, SM_CXICON,
+    SM_CXSMICON, SM_CYICON, SM_CYSMICON, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD,
+    TPM_RIGHTBUTTON, WM_APP,
 };
 
 pub const WM_TRAYICON: u32 = WM_APP + 10;
@@ -27,7 +30,7 @@ pub struct TrayIcon {
 
 impl TrayIcon {
     pub fn new(hwnd: HWND) -> Self {
-        let hicon = build_app_icon();
+        let hicon = load_app_icon(true);
         let mut tray = Self {
             hwnd,
             hicon,
@@ -131,7 +134,33 @@ unsafe fn append_item(
     let _ = AppendMenuW(menu, flags, id, PCWSTR(wide.as_ptr()));
 }
 
-/// Generates a crisp 32x32 geometric stacked-card icon in memory (zero external asset files).
+/// Loads the embedded PE application icon resource (ID 1), falling back to a procedural icon.
+pub fn load_app_icon(small: bool) -> HICON {
+    unsafe {
+        let hinst = GetModuleHandleW(None).unwrap_or_default();
+        let (cx, cy) = if small {
+            (GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON))
+        } else {
+            (GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON))
+        };
+        if let Ok(handle) = LoadImageW(
+            hinst,
+            PCWSTR(1usize as *const u16),
+            IMAGE_ICON,
+            cx,
+            cy,
+            LR_DEFAULTCOLOR,
+        ) {
+            if !handle.is_invalid() {
+                return HICON(handle.0);
+            }
+        }
+        let _ = HANDLE::default();
+        build_app_icon()
+    }
+}
+
+/// Generates a minimal 32x32 fallback icon in memory if PE resource 1 is unavailable.
 fn build_app_icon() -> HICON {
     let size = 32usize;
     let mut bgra = vec![0u8; size * size * 4];

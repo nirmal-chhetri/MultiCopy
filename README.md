@@ -1,4 +1,8 @@
-# MultiCopy
+<p align="center">
+  <img src="assets/logo.png" width="96" alt="MultiCopy logo" />
+</p>
+
+<h1 align="center">MultiCopy</h1>
 
 A single-executable, ultra-lightweight, pure-Rust native Windows 11 clipboard manager, FIFO batch paste queue, saved vault, and screen-capture + offline OCR utility.
 
